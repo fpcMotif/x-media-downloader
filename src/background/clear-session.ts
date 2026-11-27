@@ -36,6 +36,7 @@ const SETTLE_CONFIRM_MS = 1500
 
 const SWEEP_WORKLIST_MAX = 5000
 const SETTLED_RETRY_MEDIA_ID = 'settled-retry'
+const SETTLED_RETRY_DOWNLOAD_ID = 0
 const NOOP_CANCEL = (): void => {}
 type ClearAttempt = {
   readonly tweetId: string
@@ -407,10 +408,15 @@ export const makeClearSession = (deps: ClearSessionDeps): ClearSession => {
         const completed = reduceLedger(fresh, {
           type: 'Complete',
           mediaId: SETTLED_RETRY_MEDIA_ID,
+          downloadId: SETTLED_RETRY_DOWNLOAD_ID,
         })
         clearLedger.set(
           tweetId,
-          reduceLedger(completed, { type: 'Settle', mediaId: SETTLED_RETRY_MEDIA_ID }),
+          reduceLedger(completed, {
+            type: 'Settle',
+            mediaId: SETTLED_RETRY_MEDIA_ID,
+            downloadId: SETTLED_RETRY_DOWNLOAD_ID,
+          }),
         )
         trace('clear-retry-settled', { tweetId, detail: `scope=${scope}` })
         ids.push(tweetId)
@@ -471,7 +477,10 @@ export const makeClearSession = (deps: ClearSessionDeps): ClearSession => {
       if (scheduledGeneration !== generation) return
       const e = clearLedger.get(tweetId)
       if (e !== undefined) {
-        clearLedger.set(tweetId, reduceLedger(e, { type: 'Complete', mediaId: requestId }))
+        clearLedger.set(
+          tweetId,
+          reduceLedger(e, { type: 'Complete', mediaId: requestId, downloadId }),
+        )
       }
     })
     let cancel = NOOP_CANCEL
@@ -486,8 +495,8 @@ export const makeClearSession = (deps: ClearSessionDeps): ClearSession => {
           const next = reduceLedger(
             e,
             verdict === 'settle'
-              ? { type: 'Settle', mediaId: requestId }
-              : { type: 'LateInterrupt', mediaId: requestId },
+              ? { type: 'Settle', mediaId: requestId, downloadId }
+              : { type: 'LateInterrupt', mediaId: requestId, downloadId },
           )
           clearLedger.set(tweetId, next)
           trace('clear-settle', {
