@@ -37,7 +37,11 @@ const seed = (over: Partial<{ scopes: Scope[]; strategy: Strategy; expected: str
   })
 
 const completeAndSettle = (e: LedgerEntry, id: string): LedgerEntry =>
-  reduce(reduce(e, { type: 'Complete', mediaId: id }), { type: 'Settle', mediaId: id })
+  reduce(reduce(e, { type: 'Complete', mediaId: id, downloadId: 1 }), {
+    type: 'Settle',
+    mediaId: id,
+    downloadId: 1,
+  })
 
 const sweepEntry = (scopes: Scope[]): LedgerEntry =>
   createEntry({ tweetId: 'T', scopes, origin: 'sweep', strategy: 'browser', expected: ['m0'] })
@@ -86,9 +90,11 @@ describe('seedScopes (sweep is strictly list-scoped)', () => {
 describe('Completion Ledger', () => {
   it('1. Truly Complete only after every item completes AND settles', () => {
     let e = seed({ expected: ['m0', 'm1', 'm2', 'm3'] })
-    for (const m of ['m0', 'm1', 'm2', 'm3']) e = reduce(e, { type: 'Complete', mediaId: m })
+    for (const m of ['m0', 'm1', 'm2', 'm3'])
+      e = reduce(e, { type: 'Complete', mediaId: m, downloadId: 1 })
     expect(isTrulyComplete(e)).toBe(false) // still in-progress
-    for (const m of ['m0', 'm1', 'm2', 'm3']) e = reduce(e, { type: 'Settle', mediaId: m })
+    for (const m of ['m0', 'm1', 'm2', 'm3'])
+      e = reduce(e, { type: 'Settle', mediaId: m, downloadId: 1 })
     expect(isTrulyComplete(e)).toBe(true)
     expect(canClaim(e, 'bookmark')).toBe(true)
   })
@@ -103,18 +109,18 @@ describe('Completion Ledger', () => {
 
   it('3. Double onChanged for one id is deduped', () => {
     let e = seed()
-    e = reduce(e, { type: 'Complete', mediaId: 'm0' })
-    e = reduce(e, { type: 'Complete', mediaId: 'm0' })
+    e = reduce(e, { type: 'Complete', mediaId: 'm0', downloadId: 1 })
+    e = reduce(e, { type: 'Complete', mediaId: 'm0', downloadId: 1 })
     expect(e.done.size).toBe(1)
-    e = reduce(e, { type: 'Settle', mediaId: 'm0' })
+    e = reduce(e, { type: 'Settle', mediaId: 'm0', downloadId: 1 })
     expect(isTrulyComplete(e)).toBe(true)
   })
 
   it('4. Late interrupt after complete → Clear never fires', () => {
     let e = seed()
-    e = reduce(e, { type: 'Complete', mediaId: 'm0' })
+    e = reduce(e, { type: 'Complete', mediaId: 'm0', downloadId: 1 })
     expect(canClaim(e, 'bookmark')).toBe(false) // still in-progress
-    e = reduce(e, { type: 'LateInterrupt', mediaId: 'm0' })
+    e = reduce(e, { type: 'LateInterrupt', mediaId: 'm0', downloadId: 1 })
     expect(e.failed.has('m0')).toBe(true)
     expect(e.done.has('m0')).toBe(false)
     expect(isTrulyComplete(e)).toBe(false)
@@ -199,7 +205,7 @@ describe('Completion Ledger', () => {
 describe('reduce guard branches (no-op early returns)', () => {
   it('Complete for an unexpected id is ignored', () => {
     const e = seed({ expected: ['m0'] })
-    const next = reduce(e, { type: 'Complete', mediaId: 'unknown' })
+    const next = reduce(e, { type: 'Complete', mediaId: 'unknown', downloadId: 1 })
     expect(next).toBe(e) // identity: untouched
     expect(next.done.size).toBe(0)
   })
@@ -207,14 +213,14 @@ describe('reduce guard branches (no-op early returns)', () => {
   it('Complete for an already-failed id is ignored (a fail outranks a stray complete)', () => {
     let e = seed({ expected: ['m0'] })
     e = reduce(e, { type: 'Fail', mediaId: 'm0' })
-    const next = reduce(e, { type: 'Complete', mediaId: 'm0' })
+    const next = reduce(e, { type: 'Complete', mediaId: 'm0', downloadId: 1 })
     expect(next).toBe(e)
     expect(next.done.has('m0')).toBe(false)
   })
 
   it('LateInterrupt for an id that never completed is a no-op', () => {
     const e = seed({ expected: ['m0'] })
-    const next = reduce(e, { type: 'LateInterrupt', mediaId: 'm0' })
+    const next = reduce(e, { type: 'LateInterrupt', mediaId: 'm0', downloadId: 1 })
     expect(next).toBe(e)
     expect(next.failed.has('m0')).toBe(false)
   })

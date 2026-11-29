@@ -50,13 +50,14 @@ const prefersReducedMotion = (): boolean => {
   )
 }
 
+const focusOnMount: preact.RefCallback<HTMLButtonElement> = (button) => button?.focus()
+
 interface ConfirmStripArmedProps {
   readonly sentence: string
   readonly confirmLabel: string
   readonly typedWord: string | undefined
   readonly onConfirm: () => void
   readonly disarm: () => void
-  readonly cancelRef: preact.Ref<HTMLButtonElement>
   readonly stripRef: preact.Ref<HTMLDivElement>
   readonly typedValue: string
   readonly onTypedValueChange: (value: string) => void
@@ -73,7 +74,6 @@ function ConfirmStripArmed({
   typedWord,
   onConfirm,
   disarm,
-  cancelRef,
   stripRef,
   typedValue,
   onTypedValueChange,
@@ -121,7 +121,7 @@ function ConfirmStripArmed({
       <div {...stylex.props(styles.actionsRow)}>
         <button
           type="button"
-          ref={cancelRef}
+          ref={focusOnMount}
           data-slot="button"
           {...stylex.props(styles.cancelButton)}
           onClick={disarm}
@@ -393,15 +393,7 @@ export interface ConfirmStripProps {
 export function ConfirmStrip(props: ConfirmStripProps): VNode {
   const { control, sentence, confirmLabel, kind, typedWord, onConfirm, children } = props
   const { armedAt, now, typedValue, setTypedValue, disarm } = control
-  const cancelRef = useRef<HTMLButtonElement | null>(null)
   const stripRef = useRef<HTMLDivElement | null>(null)
-
-  // Focus moves to Cancel on arm — repeating the arming keystroke cancels,
-  // never confirms (§2.4 "Keyboard path").
-  useEffect(() => {
-    if (armedAt === null) return
-    cancelRef.current?.focus()
-  }, [armedAt])
 
   useEffect(() => {
     if (armedAt === null) return undefined
@@ -456,7 +448,6 @@ export function ConfirmStrip(props: ConfirmStripProps): VNode {
           typedWord={typedWord}
           onConfirm={onConfirm}
           disarm={disarm}
-          cancelRef={cancelRef}
           stripRef={stripRef}
           typedValue={typedValue}
           onTypedValueChange={setTypedValue}
