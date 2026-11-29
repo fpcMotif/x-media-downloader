@@ -240,3 +240,63 @@ it('authenticates and durably accepts bulk item submissions in a single mutation
     { bytes: 600, count: 3 },
   )
 })
+
+it('hands the lease to the longest-waiting job when a transfer slice releases', async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const first = await t.mutation(submit, input)
+  vi.setSystemTime(Date.now() + 1_000)
+  const second = await t.mutation(submit, { ...input, mediaId: 'second' })
+  const owner = await t.mutation(claim, { id: first.id })
+  vi.setSystemTime(Date.now() + 90_000)
+  expect(
+    await t.mutation(checkpoint, {
+      id: first.id,
+      fence: owner?.fence,
+      progress: { ...progress, offset: 2, total: 4 },
+      release: true,
+      completed: false,
+    }),
+  ).toBe(true)
+  expect(await t.mutation(claim, { id: first.id })).toBeNull()
+  expect((await t.mutation(claim, { id: second.id }))?.status).toBe('uploading')
+  const pending = await t.run((ctx) => ctx.db.system.query('_scheduled_functions').collect())
+  const runsFor = (id: Id<'relay_jobs'>) =>
+    pending.filter(
+      (job) =>
+        job.name.startsWith('relayWorker') &&
+        job.state.kind === 'pending' &&
+        job.args[0]?.id === id,
+    )
+  expect(runsFor(first.id)).toHaveLength(1)
+})
+
+it('releases a lone job back to itself so its transfer continues', async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const only = await t.mutation(submit, input)
+  const owner = await t.mutation(claim, { id: only.id })
+  vi.setSystemTime(Date.now() + 90_000)
+  await t.mutation(checkpoint, {
+    id: only.id,
+    fence: owner?.fence,
+    progress: { ...progress, offset: 2, total: 4 },
+    release: true,
+    completed: false,
+  })
+  expect((await t.mutation(claim, { id: only.id }))?.status).toBe('uploading')
+})
+
+it('starts the elapsed-time budget at the first claim, not at acceptance', async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const waiting = await t.mutation(submit, input)
+  vi.setSystemTime(Date.now() + 60 * 60 * 1000 + 1)
+  const owner = await t.mutation(claim, { id: waiting.id })
+  expect(owner?.status).toBe('uploading')
+  vi.setSystemTime(Date.now() + 60 * 60 * 1000 + 1)
+  expect(await t.mutation(claim, { id: waiting.id })).toBeNull()
+  expect(await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })).toEqual([
+    expect.objectContaining({ status: 'failed', error: 'Elapsed-time limit reached' }),
+  ])
+})
