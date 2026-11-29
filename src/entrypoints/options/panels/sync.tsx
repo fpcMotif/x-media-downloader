@@ -173,7 +173,7 @@ export function SyncPanel({ settings, update, reload }: PanelProps) {
   const cloudOn = settings.cloudSyncEnabled
   const convexUrl = settings.convexUrl
   const convexSecret = settings.convexSyncSecret
-  const configKey = `${convexUrl}\n${convexSecret}`
+  const configKey = `${cloudOn}\n${convexUrl}\n${convexSecret}`
   const [syncStatusKey, setSyncStatusKey] = useState(configKey)
   if (syncStatusKey !== configKey) {
     setSyncStatusKey(configKey)
@@ -181,10 +181,7 @@ export function SyncPanel({ settings, update, reload }: PanelProps) {
   }
   const convexAccess = useOriginGrant(cloudOn ? convexOriginPattern(convexUrl) : Option.none())
   useEffect(() => {
-    if (!cloudOn) {
-      setSyncStatus(null)
-      return
-    }
+    if (!cloudOn) return
     void browser.runtime
       .sendMessage({ _tag: 'SyncStatusRequest' })
       .then((s) => setSyncStatus(Option.getOrNull(decodeSyncStatus(s))))
@@ -192,11 +189,13 @@ export function SyncPanel({ settings, update, reload }: PanelProps) {
   }, [cloudOn])
 
   const uploadOn = settings.cloudUploadEnabled
+  const [cloudStatusFor, setCloudStatusFor] = useState(uploadOn)
+  if (cloudStatusFor !== uploadOn) {
+    setCloudStatusFor(uploadOn)
+    setCloudStatus(null)
+  }
   useEffect(() => {
-    if (!uploadOn) {
-      setCloudStatus(null)
-      return undefined
-    }
+    if (!uploadOn) return undefined
     const poll = (): void => {
       void browser.runtime
         .sendMessage({ _tag: 'CloudStatusRequest' })

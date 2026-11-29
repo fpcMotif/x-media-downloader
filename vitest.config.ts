@@ -1,8 +1,19 @@
+import path from 'node:path'
+import stylex from '@stylexjs/unplugin/vite'
 import { defineConfig } from 'vitest/config'
 import { WxtVitest } from 'wxt/testing/vitest-plugin'
 
 export default defineConfig({
-  plugins: [WxtVitest()],
+  plugins: [
+    {
+      ...stylex({
+        unstable_moduleResolution: { type: 'commonJS', rootDir: process.cwd() },
+        aliases: { '@/*': [path.join(process.cwd(), 'src', '*')] },
+      }),
+      configureServer: undefined,
+    },
+    WxtVitest(),
+  ],
   test: {
     environment: 'happy-dom',
     include: ['src/**/*.{test,spec}.{ts,tsx}'],
