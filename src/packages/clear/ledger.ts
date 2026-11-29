@@ -24,17 +24,17 @@ export interface LedgerEntry {
   readonly origin: Origin
   readonly strategy: Strategy
   readonly expected: ReadonlySet<string>
-  readonly done: ReadonlySet<string>
+  readonly done: ReadonlyMap<string, number>
   readonly failed: ReadonlySet<string>
   readonly inProgress: ReadonlySet<string> // ids not yet confirmed settled via downloads.search
   readonly clear: Readonly<Record<Scope, ClearStatus>>
 }
 
 export type Action =
-  | { type: 'Complete'; mediaId: string } // onChanged 'complete' — recorded, but still settling
-  | { type: 'Settle'; mediaId: string } // download left the in-progress set (search confirms)
+  | { type: 'Complete'; mediaId: string; downloadId: number } // onChanged 'complete' — recorded, but still settling
+  | { type: 'Settle'; mediaId: string; downloadId: number } // download left the in-progress set (search confirms)
   | { type: 'Fail'; mediaId: string } // onChanged 'interrupted'/'failed'
-  | { type: 'LateInterrupt'; mediaId: string } // a recorded 'complete' that later interrupts pre-settle
+  | { type: 'LateInterrupt'; mediaId: string; downloadId: number } // a recorded 'complete' that later interrupts pre-settle
   | { type: 'Extend'; ids: string[] } // re-download of the same tweet: union new media ids in
   | { type: 'ClaimClear'; scope: Scope } // CAS: none|failed -> clearing
   | { type: 'ResolveClear'; scope: Scope; ok: boolean } // clearing -> cleared|failed
@@ -52,7 +52,7 @@ export function createEntry(input: {
     origin: input.origin,
     strategy: input.strategy,
     expected: new Set(input.expected),
-    done: new Set(),
+    done: new Map(),
     failed: new Set(),
     inProgress: new Set(input.expected), // everything starts in-flight
     clear: { bookmark: 'none', like: 'none', notInterested: 'none' },
@@ -83,31 +83,43 @@ const without = <T>(s: ReadonlySet<T>, x: T): Set<T> => {
   return n
 }
 const withItem = <T>(s: ReadonlySet<T>, x: T): Set<T> => new Set(s).add(x)
+const withoutKey = <K, V>(m: ReadonlyMap<K, V>, k: K): Map<K, V> => {
+  const n = new Map(m)
+  n.delete(k)
+  return n
+}
 
 export function reduce(e: LedgerEntry, a: Action): LedgerEntry {
   switch (a.type) {
     case 'Complete':
       // Only expected, not-failed ids count. Set semantics dedupe a double onChanged.
       if (!e.expected.has(a.mediaId) || e.failed.has(a.mediaId)) return e
-      return { ...e, done: withItem(e.done, a.mediaId) }
+      if (e.done.get(a.mediaId) === a.downloadId) return e
+      return {
+        ...e,
+        done: new Map(e.done).set(a.mediaId, a.downloadId),
+        inProgress: withItem(e.inProgress, a.mediaId),
+      }
 
     case 'Settle':
+      if (e.done.get(a.mediaId) !== a.downloadId) return e
       return { ...e, inProgress: without(e.inProgress, a.mediaId) }
 
     case 'Fail':
+      if (!e.expected.has(a.mediaId)) return e
       return {
         ...e,
         failed: withItem(e.failed, a.mediaId),
-        done: without(e.done, a.mediaId),
+        done: withoutKey(e.done, a.mediaId),
         inProgress: without(e.inProgress, a.mediaId),
       }
 
     case 'LateInterrupt':
       // A recorded completion that interrupts before it settled: it must NOT count.
-      if (!e.done.has(a.mediaId)) return e
+      if (e.done.get(a.mediaId) !== a.downloadId) return e
       return {
         ...e,
-        done: without(e.done, a.mediaId),
+        done: withoutKey(e.done, a.mediaId),
         failed: withItem(e.failed, a.mediaId),
         inProgress: without(e.inProgress, a.mediaId),
       }
@@ -120,7 +132,7 @@ export function reduce(e: LedgerEntry, a: Action): LedgerEntry {
       // must re-complete + settle before Truly Complete.
       const expected = new Set(e.expected)
       const inProgress = new Set(e.inProgress)
-      const done = new Set(e.done)
+      const done = new Map(e.done)
       const failed = new Set(e.failed)
       for (const id of a.ids) {
         expected.add(id)
