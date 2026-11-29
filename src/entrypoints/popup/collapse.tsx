@@ -37,11 +37,9 @@ export function Collapse({
 
 export function useLingeringValue<T>(value: T | null): T | null {
   const [held, setHeld] = useState<T | null>(value)
+  if (value !== null && value !== held) setHeld(value)
   useEffect(() => {
-    if (value !== null) {
-      setHeld(value)
-      return undefined
-    }
+    if (value !== null) return undefined
     const timer = setTimeout(() => setHeld(null), LINGER_MS)
     return () => clearTimeout(timer)
   }, [value])

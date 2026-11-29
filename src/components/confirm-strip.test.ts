@@ -10,7 +10,7 @@ const source = readFileSync(fileURLToPath(import.meta.resolve('./confirm-strip.t
 
 describe('ConfirmStrip source', () => {
   it('moves focus to the Cancel button on arm', () => {
-    expect(source).toContain('cancelRef.current?.focus()')
+    expect(source).toContain('ref={focusOnMount}')
   })
 
   it('handles Escape and refocuses the original trigger', () => {
