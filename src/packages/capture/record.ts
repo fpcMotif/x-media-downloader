@@ -168,7 +168,7 @@ const mediaRefs = (
  * `author` is resolved by the caller via {@link findAuthor} (the outer tweet's
  * author, never a quoted/retweeted tweet's), and media rides in pre-resolved as
  * `mediaRaw` (no re-walk identity preserved). Returns `null` when the
- * node carries no tweet `legacy`.
+ * node carries neither a tweet discriminator nor tweet `legacy`.
  *
  * @see ADR-0016
  */
@@ -181,27 +181,58 @@ export function tweetRecordFromNode(args: {
 }): TweetRecord | null {
   const { node, author, mediaRaw, source, capturedAt } = args
   const tweet = node
-  const legacy = tweet['legacy']
-  if (!isObj(legacy)) return null
+  const rawLegacy = tweet['legacy']
+  if (
+    !isObj(rawLegacy) &&
+    (tweet['__typename'] !== 'Tweet' || (!isObj(tweet['core']) && !isObj(tweet['details'])))
+  )
+    return null
+  const legacy = isObj(rawLegacy) ? rawLegacy : {}
+  const details = isObj(tweet['details']) ? tweet['details'] : {}
+  const oldEntities = isObj(legacy['entities']) ? legacy['entities'] : {}
+  const normalized = {
+    ...legacy,
+    entities: {
+      ...oldEntities,
+      urls: tweet['url_entities'] ?? oldEntities['urls'] ?? [],
+      user_mentions: tweet['mention_entities'] ?? oldEntities['user_mentions'] ?? [],
+      hashtags: details['hashtag_entities'] ?? oldEntities['hashtags'] ?? [],
+    },
+  } satisfies JsonObject
+  const reply = isObj(tweet['reply_to_results']) ? tweet['reply_to_results'] : {}
+  const replyUser = tweet['reply_to_user_results']
 
   const tweetId = str(tweet['rest_id']) ?? str(legacy['id_str']) ?? ''
-  const rawText = str(legacy['full_text']) ?? ''
+  const rawText = str(details['full_text']) ?? str(legacy['full_text']) ?? ''
 
   return {
     tweetId,
     conversationId: str(legacy['conversation_id_str']) ?? tweetId,
-    ...optionalEntry('inReplyToTweetId', str(legacy['in_reply_to_status_id_str'])),
-    ...optionalEntry('inReplyToHandle', str(legacy['in_reply_to_screen_name'])),
+    ...optionalEntry(
+      'inReplyToTweetId',
+      str(legacy['in_reply_to_status_id_str']) ?? str(reply['rest_id']),
+    ),
+    ...optionalEntry(
+      'inReplyToHandle',
+      str(legacy['in_reply_to_screen_name']) ??
+        (isObj(replyUser) ? findAuthor(replyUser).handle || undefined : undefined),
+    ),
     author: findAuthor(tweet),
-    text: expandText(rawText, urlEntities(legacy)),
+    text: expandText(rawText, urlEntities(normalized)),
     rawText,
-    ...optionalEntry('createdAt', createdAtMs(legacy)),
+    ...optionalEntry(
+      'createdAt',
+      isNumber(details['created_at_ms']) ? details['created_at_ms'] : createdAtMs(legacy),
+    ),
     ...optionalEntry('lang', str(legacy['lang'])),
-    links: joinedLinks(legacy, tweet['card']),
+    links: joinedLinks(normalized, tweet['card']),
     media: mediaRefs(tweetId, author.handle, mediaRaw),
-    mentions: mentions(legacy),
-    hashtags: hashtags(legacy),
-    ...optionalEntry('quotedTweetId', nestedRestId(tweet, 'quoted_status_result')),
+    mentions: mentions(normalized),
+    hashtags: hashtags(normalized),
+    ...optionalEntry(
+      'quotedTweetId',
+      nestedRestId(tweet, 'quoted_status_result') ?? nestedRestId(tweet, 'quoted_tweet_results'),
+    ),
     ...optionalEntry('retweetOf', nestedRestId(tweet, 'retweeted_status_result')),
     source,
     sourceRank: sourceRank(source),

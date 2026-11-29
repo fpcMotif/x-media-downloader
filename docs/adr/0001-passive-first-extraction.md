@@ -1,6 +1,7 @@
 # ADR-0001 — Passive-first extraction with opt-in authenticated fallback
 
-- **Status:** Accepted (2026-06-07)
+- **Status:** Accepted (2026-06-07); amended by ADR-0024 (x-web endpoints and
+  passive replay of server-rendered Relay data)
 
 ## Context
 

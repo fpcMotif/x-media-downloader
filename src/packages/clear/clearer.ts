@@ -35,7 +35,8 @@ export const CLEAR_TESTID = {
   like: { active: 'unlike', cleared: 'like' },
 } satisfies Record<MembershipScope, { readonly active: string; readonly cleared: string }>
 
-export const TWEET_ARTICLE_SEL = 'article[data-testid="tweet"]'
+export const TWEET_ARTICLE_SEL =
+  'article[data-testid="tweet"], html[data-app-version] article:has(a[href*="/status/"])'
 
 /** The membership Worklist scope for a LIST page: a Likes page clears only Likes,
  *  a Bookmarks page clears only Bookmarks. Null anywhere else (incl. the timeline).
@@ -145,6 +146,12 @@ export function shouldClickScope(input: {
  *  different post. */
 const QUOTE_CARD_SEL = 'div[role="link"]'
 
+export function ownsTweetElement(article: Element, el: Element): boolean {
+  if (el.closest('article') !== article) return false
+  const quote = el.closest(QUOTE_CARD_SEL)
+  return quote === null || !article.contains(quote)
+}
+
 /**
  * Resolve an `<article>`'s OWN tweetId (spec §4.4 id-match guard). Prefer the
  * canonical permalink — the status link wrapping the timestamp `<time>` — and
@@ -154,7 +161,7 @@ const QUOTE_CARD_SEL = 'div[role="link"]'
  */
 export function tweetIdOfArticle(article: Element): Option.Option<string> {
   const anchors = [...article.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]')].filter(
-    (a) => a.closest(QUOTE_CARD_SEL) === null,
+    (a) => ownsTweetElement(article, a),
   )
   const ordered = [
     ...anchors.filter((a) => a.querySelector('time') !== null),
@@ -203,18 +210,35 @@ export function findArticle(root: ParentNode, tweetId: string): Option.Option<El
 
 /** A control with this testid in the article's OWN action bar — never one nested
  *  in a quoted-tweet card (which belongs to a different post). */
-function ownControl(article: Element, testid: string): HTMLElement | null {
-  for (const el of article.querySelectorAll<HTMLElement>(`[data-testid="${testid}"]`)) {
-    if (el.closest(QUOTE_CARD_SEL) === null) return el
+function ownSelector(article: Element, selector: string): Option.Option<HTMLElement> {
+  for (const el of article.querySelectorAll<HTMLElement>(selector)) {
+    if (ownsTweetElement(article, el)) return Option.some(el)
   }
-  return null
+  return Option.none()
+}
+
+function ownControl(article: Element, testid: string): HTMLElement | null {
+  return Option.getOrNull(ownSelector(article, `[data-testid="${testid}"]`))
+}
+
+function membershipButton(
+  article: Element,
+  scope: MembershipScope,
+  pressed: boolean,
+): Option.Option<HTMLElement> {
+  return ownSelector(
+    article,
+    `[data-engagement-action="${scope}"] button[aria-pressed="${pressed}"]`,
+  )
 }
 
 /** The control to click to clear this scope, or null if not a member / not found. */
 export function clearControl(article: Element, scope: MembershipScope): HTMLElement | null {
-  return ownControl(article, CLEAR_TESTID[scope].active)
+  return (
+    ownControl(article, CLEAR_TESTID[scope].active) ??
+    Option.getOrNull(membershipButton(article, scope, true))
+  )
 }
-
 /** Is the tweet currently a member of this scope? (its active un-control present) */
 export function isMember(article: Element, scope: MembershipScope): boolean {
   return clearControl(article, scope) !== null
@@ -223,7 +247,7 @@ export function isMember(article: Element, scope: MembershipScope): boolean {
 /** Flip confirmed when the active control is gone (it became the cleared control,
  *  or the article detached). The sole signal that authorizes marking `cleared`. */
 export function flipConfirmed(article: Element, scope: MembershipScope): boolean {
-  return !article.isConnected || ownControl(article, CLEAR_TESTID[scope].active) === null
+  return !article.isConnected || clearControl(article, scope) === null
 }
 
 /** The tweet is already in the cleared state for this scope (the non-member
@@ -231,7 +255,10 @@ export function flipConfirmed(article: Element, scope: MembershipScope): boolean
  *  goal ("not in this list") is satisfied, so the scope reports success without a
  *  click. Distinct from "neither control found" (ambiguous → not satisfied). */
 export function alreadyCleared(article: Element, scope: MembershipScope): boolean {
-  return ownControl(article, CLEAR_TESTID[scope].cleared) !== null
+  return (
+    ownControl(article, CLEAR_TESTID[scope].cleared) !== null ||
+    Option.isSome(membershipButton(article, scope, false))
+  )
 }
 
 /** Every bookmark/like-ish data-testid actually present in an article — the tell
@@ -299,7 +326,15 @@ export function classifyFlip(
 /** The tweet's OWN "…" caret button (never a quoted card's). Clicking it opens the
  *  feedback menu where "Not interested" lives. */
 export function caretControl(article: Element): HTMLElement | null {
-  return ownControl(article, 'caret')
+  return (
+    ownControl(article, 'caret') ??
+    Option.getOrNull(
+      ownSelector(
+        article,
+        'button[aria-label="More"][data-slot="xds-menu-trigger"][aria-haspopup="menu"]',
+      ),
+    )
+  )
 }
 
 /** X's "Not interested" feedback icon — a frowning face, used ONLY for the
@@ -349,7 +384,7 @@ export function notInterestedConfirmed(article: Element): boolean {
 
 /** The virtualized timeline CELL that wraps a tweet — captured BEFORE the clear,
  *  since X replaces the article with the feedback stub in-place. */
-export const CELL_SEL = 'div[data-testid="cellInnerDiv"]'
+export const CELL_SEL = 'div[data-testid="cellInnerDiv"], html[data-app-version] li[data-index]'
 export function cellOf(article: Element): Element | null {
   return article.closest(CELL_SEL)
 }
@@ -392,7 +427,7 @@ const FEEDBACK_HEADLINE_TEXT = /will use this|使用這項資訊|這項資訊|�
  *  is never a stub — that gate makes the CSS collapse recycling-safe: a cell
  *  recycled to a real post stops matching and is shown again. */
 export function isClearedStub(cell: Element): boolean {
-  if (cell.querySelector(TWEET_ARTICLE_SEL) !== null) return false // a live tweet
+  if ([...cell.querySelectorAll('article')].some((a) => a.matches(TWEET_ARTICLE_SEL))) return false // a live tweet
   const text = elementText(cell)
   return (
     FEEDBACK_HEADLINE_TEXT.test(text) ||
@@ -411,7 +446,9 @@ export function isClearedStub(cell: Element): boolean {
  * @see ADR-0010
  */
 export const CLEARED_STUB_ATTR = 'data-xmd-cleared'
-export const CLEARED_STUB_CSS = `${CELL_SEL}[${CLEARED_STUB_ATTR}] > *{display:none !important}`
+export const CLEARED_STUB_CSS = CELL_SEL.split(',')
+  .map((selector) => `${selector.trim()}[${CLEARED_STUB_ATTR}] > *{display:none !important}`)
+  .join('\n')
 
 /** What a Release leg polling a permalink actually saw when the target tweet
  *  never mounted — the only window into WHY (still loading vs. X's own

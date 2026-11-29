@@ -1,6 +1,7 @@
 # ADR-0009 — Bookmarks & Likes archive: history records, DOM-click removal, durable index
 
-- **Status:** Accepted (2026-06-11)
+- **Status:** Accepted (2026-06-11); amended by ADR-0024 (x-web action-bar
+  controls)
 
 ## Context
 
@@ -57,7 +58,9 @@ tensions with the existing design:
   permalink, text, and links. Removal stays opt-in for exactly this reason.
 - DOM-click removal depends on X's `data-testid` attributes (`removeBookmark`,
   `unlike`) — the same stability class the overlay already accepts for
-  `article[data-testid="tweet"]`.
+  `article[data-testid="tweet"]`. On x-web, which has no testids, it reads the
+  `aria-pressed` state of the `[data-engagement-action]` button instead
+  (ADR-0024).
 
 ## Alternatives considered
 

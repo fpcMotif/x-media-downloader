@@ -12,6 +12,7 @@ export interface RawMedia {
   readonly type: 'photo' | 'video' | 'animated_gif'
   readonly media_url_https: string
   readonly id_str?: string
+  readonly original_info?: { readonly width: number; readonly height: number }
   readonly video_info?: { readonly variants: ReadonlyArray<Variant> }
 }
 
@@ -60,6 +61,7 @@ export function resolveTweetMedia(tweet: RawTweet): MediaItem[] {
         previewUrl: m.media_url_https,
         ext: extFromUrl(m.media_url_https, 'jpg'),
         index: out.length,
+        ...(m.original_info && { width: m.original_info.width, height: m.original_info.height }),
       })
       return
     }
@@ -79,6 +81,7 @@ export function resolveTweetMedia(tweet: RawTweet): MediaItem[] {
       previewUrl: m.media_url_https,
       ext: extFromUrl(variant.value.url, 'mp4'),
       index: out.length,
+      ...(m.original_info && { width: m.original_info.width, height: m.original_info.height }),
       ...(variant.value.bitrate !== undefined && { bitrate: variant.value.bitrate }),
     })
   })
