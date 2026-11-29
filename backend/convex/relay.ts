@@ -10,6 +10,7 @@ import {
 import type { Doc, Id } from './_generated/dataModel'
 import { assertSecret } from './auth'
 import {
+  elapsedMs,
   LEASE_MS,
   limits,
   publicJob,
@@ -26,6 +27,7 @@ import {
 } from '../../src/packages/kernel/source-policy'
 
 const MAX_BATCH_ITEMS = 200
+const HEAD_RECHECK_MS = 60_000
 const worker = makeFunctionReference<'action', { id: Id<'relay_jobs'> }, null>('relayWorker:run')
 const wakeRef = makeFunctionReference<'mutation', { id: Id<'relay_jobs'> }, null>('relay:wake')
 const hosts = [...X_MEDIA_HOSTS, ...META_MEDIA_HOSTS]
@@ -333,7 +335,7 @@ export const retry = mutation({
     const c = await controls(ctx)
     if (!job || job.status !== 'failed' || !c.connected || !c.enabled || job.epoch !== c.epoch)
       return false
-    if (Date.now() - job.acceptedAt >= job.maxElapsedMs || job.failures >= job.maxRetries)
+    if (elapsedMs(job, Date.now()) >= job.maxElapsedMs || job.failures >= job.maxRetries)
       return false
     await ctx.db.patch(job._id, { status: 'queued', error: undefined, nextAt: Date.now() })
     await ctx.scheduler.runAfter(0, worker, { id: job._id })
@@ -349,7 +351,7 @@ export const claim = internalMutation({
     if (!job || job.status === 'completed' || job.status === 'failed') return null
     const c = await controls(ctx)
     const now = Date.now()
-    if (!c.connected || c.epoch !== job.epoch || now - job.acceptedAt >= job.maxElapsedMs) {
+    if (!c.connected || c.epoch !== job.epoch || elapsedMs(job, now) >= job.maxElapsedMs) {
       await ctx.db.patch(id, {
         status: 'failed',
         error:
@@ -369,9 +371,26 @@ export const claim = internalMutation({
       await ctx.scheduler.runAfter(due - now, wakeRef, { id })
       return null
     }
+    if (job.status === 'queued') {
+      const head = await ctx.db
+        .query('relay_jobs')
+        .withIndex('by_status_next', (q) => q.eq('status', 'queued'))
+        .first()
+      if (head && head._id !== id) {
+        await ctx.scheduler.runAfter(0, worker, { id: head._id })
+        await ctx.scheduler.runAfter(HEAD_RECHECK_MS, wakeRef, { id })
+        return null
+      }
+    }
     const fence = c.fence + 1
     await ctx.db.patch(c._id, { active: id, fence, leaseUntil: now + LEASE_MS })
-    await ctx.db.patch(id, { fence, leaseUntil: now + LEASE_MS, status: 'uploading', at: now })
+    await ctx.db.patch(id, {
+      fence,
+      leaseUntil: now + LEASE_MS,
+      status: 'uploading',
+      at: now,
+      startedAt: job.startedAt ?? now,
+    })
     await ctx.scheduler.runAfter(LEASE_MS, wakeRef, { id })
     return await ctx.db.get(id)
   },
@@ -466,13 +485,11 @@ export const checkpoint = internalMutation({
     })
     if (args.release || args.completed || failed) {
       await ctx.db.patch(c._id, { active: undefined, leaseUntil: 0 })
-      if (status === 'queued')
-        await ctx.scheduler.runAfter(Math.max(0, nextAt - now), worker, { id: job._id })
       const next = await ctx.db
         .query('relay_jobs')
         .withIndex('by_status_next', (q) => q.eq('status', 'queued'))
         .first()
-      if (next && next._id !== job._id)
+      if (next)
         await ctx.scheduler.runAfter(Math.max(0, next.nextAt - now), worker, { id: next._id })
     }
     return true

@@ -46,6 +46,7 @@ export const relayFields = {
   status: relayState,
   at: v.number(),
   acceptedAt: v.number(),
+  startedAt: v.optional(v.number()),
   epoch: v.number(),
   fence: v.number(),
   leaseUntil: v.number(),
@@ -80,6 +81,9 @@ export const publicJob = v.object({
   uploadedBytes: v.number(),
   peakRss: v.number(),
 })
+
+export const elapsedMs = (job: { readonly startedAt?: number }, now: number): number =>
+  job.startedAt === undefined ? 0 : now - job.startedAt
 
 function limit(raw: string | undefined, fallback: number, ceiling: number): number {
   if (!raw) return fallback

@@ -6,7 +6,7 @@ import { action, internalAction } from './_generated/server'
 import { assertSecret } from './auth'
 import { setupReason } from './relayModel'
 import type { Doc, Id } from './_generated/dataModel'
-import { CHUNK_BYTES, relayProgress } from './relayModel'
+import { CHUNK_BYTES, elapsedMs, relayProgress } from './relayModel'
 import {
   fetchSource,
   validateSourceUrl,
@@ -180,7 +180,7 @@ export const run = internalAction({
     }
     const deadline = AbortSignal.timeout(120_000)
     const allowed = async () => {
-      if (deadline.aborted || Date.now() - job.acceptedAt >= job.maxElapsedMs)
+      if (deadline.aborted || elapsedMs(job, Date.now()) >= job.maxElapsedMs)
         throw new RelayFailure('Elapsed-time limit reached', true)
       if (!(await ctx.runQuery(authorized, { id, fence })))
         throw new RelayStopped('Relay stopped at request boundary')
