@@ -1,9 +1,16 @@
 import { describe, it, expect, vi } from 'vitest'
 import { Schema } from 'effect'
 import { makeAdmissionGate, PROBE_CONCURRENCY } from './admission-gate'
-import { Settings, type MediaItem } from '@/packages/schema'
+import { makeRemoteUpload } from './remote-upload'
+import { Settings, type MediaItem, type JsonValue } from '@/packages/schema'
 import type { SavedIndex } from '@/packages/sync/saved-index'
 import type { SizeProbePort } from '@/packages/download/size-probe'
+import type { DurableStore } from '@/packages/kernel/durable-store'
+
+const ProbeBatchCall = Schema.Struct({
+  path: Schema.String,
+  args: Schema.Struct({ sourceUrls: Schema.Array(Schema.String) }),
+})
 
 const baseSettings = (over: Partial<typeof Settings.Type>): typeof Settings.Type => ({
   ...Schema.decodeUnknownSync(Settings)({}),
@@ -356,5 +363,55 @@ describe('makeAdmissionGate', () => {
       { item: filtered, reason: 'filtered-type' },
       { item: overBudget, reason: 'daily-budget' },
     ])
+  })
+
+  it('starts all remote probes concurrently so makeRemoteUpload coalesces >8 items into one probeBatch call', async () => {
+    const requests: Array<{ path: string; urls: ReadonlyArray<string> }> = []
+    let stored: JsonValue = null
+    const store: DurableStore = {
+      get: async () => stored,
+      set: async (next) => {
+        stored = next
+      },
+    }
+    const remoteSettings = baseSettings({
+      cloudUploadEnabled: true,
+      convexDriveEnabled: true,
+      convexDriveConnected: true,
+      saveToDisk: false,
+      convexUrl: 'https://test.convex.cloud',
+      convexSyncSecret: 'test-secret',
+      cloudDeviceId: 'device',
+    })
+    const remote = makeRemoteUpload({
+      getSettings: async () => remoteSettings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const parsed = Schema.decodeUnknownSync(ProbeBatchCall)(
+          JSON.parse(Schema.decodeUnknownSync(Schema.String)(init?.body)),
+        )
+        requests.push({ path: parsed.path, urls: parsed.args.sourceUrls })
+        return Response.json({
+          status: 'success',
+          value: parsed.args.sourceUrls.map((_u, idx) => 100 + idx),
+        })
+      },
+    })
+    const gate = makeAdmissionGate({
+      getSettings: async () => remoteSettings,
+      savedMediaIndex: savedIndexReturning([]),
+      queryConvexMedia,
+      sizeProbe: { probe: async () => 1 },
+      remoteSizeProbe: { probe: remote.probe },
+      readTodayBudget: async () => ({ bytes: 0, count: 0 }),
+    })
+    const count = PROBE_CONCURRENCY + 4
+    const items = Array.from({ length: count }, (_, i) => item({ id: `r${i}`, postId: `P${i}` }))
+    const res = await gate.admit(items)
+    expect(res.admitted).toHaveLength(count)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.path).toBe('relayWorker:probeBatch')
+    expect(requests[0]?.urls).toHaveLength(count)
   })
 })

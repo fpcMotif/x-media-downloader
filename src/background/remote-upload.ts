@@ -34,6 +34,30 @@ const BatchItemResult = Schema.Struct({
 })
 const BatchAcceptance = Schema.Array(BatchItemResult)
 const Setup = Schema.Struct({ available: Schema.Boolean, reason: Schema.NullOr(Schema.String) })
+const STATUS_BATCH = 100
+const RETRY_BATCH = 200
+const PROBE_BATCH = 200
+const BUDGET_CACHE_TTL_MS = 5000
+const BudgetResult = Schema.Struct({ bytes: Schema.Number, count: Schema.Number })
+const ProbeResult = Schema.NullOr(Schema.Number)
+const BatchProbeResult = Schema.Array(ProbeResult)
+const RetriedMediaIds = Schema.Array(Schema.String)
+
+interface BudgetCacheEntry {
+  readonly expiresAt: number
+  readonly value: { bytes: number; count: number }
+}
+
+interface PendingProbe {
+  readonly url: string
+  readonly resolve: (value: Option.Option<number>) => void
+  readonly reject: (error: Error) => void
+}
+
+const isMissingFunction = (error: Error, fnName: string): boolean =>
+  error instanceof ConvexFunctionError &&
+  (error.errorMessage.includes('Could not find') || error.errorMessage.includes(fnName))
+
 const Status = Schema.Array(
   Schema.Struct({
     mediaId: Schema.String,
@@ -138,6 +162,14 @@ export function makeRemoteUpload(deps: {
       port[endpoint](path, { ...args, secret }).pipe(Effect.provide(http)),
     )
   }
+  const budgetCache = new Map<string, BudgetCacheEntry>()
+  const budgetInFlight = new Map<string, Promise<{ bytes: number; count: number }>>()
+  let budgetEpoch = 0
+  const invalidateBudgetCache = (): void => {
+    budgetEpoch += 1
+    budgetCache.clear()
+    budgetInFlight.clear()
+  }
   const setup = async (): Promise<RelaySetup> => {
     const settings = await deps.getSettings()
     if (!settings.convexUrl || !settings.convexSyncSecret)
@@ -161,7 +193,12 @@ export function makeRemoteUpload(deps: {
       const readiness = await setup()
       if (!readiness.available) throw new Error(readiness.reason ?? 'Relay unavailable')
     }
-    await call(settings, 'mutation', 'relay:control', { enabled, accepting, connected })
+    invalidateBudgetCache()
+    try {
+      await call(settings, 'mutation', 'relay:control', { enabled, accepting, connected })
+    } finally {
+      invalidateBudgetCache()
+    }
   }
   const submit = async (
     settings: Settings,
@@ -207,23 +244,45 @@ export function makeRemoteUpload(deps: {
       return created ? [single.mediaId] : []
     }
     const origin = deploymentOrigin(receipts[0]!.deploymentUrl)
-    const wireItems = receipts.map((r) => ({
-      mediaId: r.mediaId,
-      deviceId: r.deviceId,
-      sourceUrl: r.sourceUrl,
-      path: r.path,
-      contentType: r.contentType,
-      budgetDay: r.budgetDay ?? localDay(Date.now()),
-      estimatedBytes: r.estimatedBytes ?? 0,
-    }))
+    const sharedDeviceId = receipts[0]!.deviceId
+    const sameDevice = receipts.every((r) => r.deviceId === sharedDeviceId)
+    const toWireItems = (includeDeviceId: boolean) =>
+      receipts.map((r) => ({
+        ...(includeDeviceId && { deviceId: r.deviceId }),
+        mediaId: r.mediaId,
+        sourceUrl: r.sourceUrl,
+        path: r.path,
+        contentType: r.contentType,
+        budgetDay: r.budgetDay ?? localDay(Date.now()),
+        estimatedBytes: r.estimatedBytes ?? 0,
+      }))
+    const invokeSubmitBatch = async (): Promise<JsonValue> => {
+      const target = { deploymentUrl: origin, syncSecret: receipts[0]!.syncSecret }
+      const args = sameDevice
+        ? { deviceId: sharedDeviceId, items: toWireItems(false) }
+        : { items: toWireItems(true) }
+      try {
+        return await call(settings, 'mutation', 'relay:submitBatch', args, target)
+      } catch (error) {
+        if (
+          sameDevice &&
+          error instanceof ConvexFunctionError &&
+          (error.errorMessage.includes('deviceId') ||
+            error.errorMessage.includes('ArgumentValidationError'))
+        ) {
+          return await call(
+            settings,
+            'mutation',
+            'relay:submitBatch',
+            { items: toWireItems(true) },
+            target,
+          )
+        }
+        throw error
+      }
+    }
     try {
-      const raw = await call(
-        settings,
-        'mutation',
-        'relay:submitBatch',
-        { items: wireItems },
-        { deploymentUrl: origin, syncSecret: receipts[0]!.syncSecret },
-      )
+      const raw = await invokeSubmitBatch()
       const results = Schema.decodeUnknownSync(BatchAcceptance)(raw)
       const acceptedMediaIds = new Set<string>()
       const createdMediaIds: string[] = []
@@ -328,9 +387,13 @@ export function makeRemoteUpload(deps: {
       }
 
       const unaccepted = candidateReceipts.filter((r) => !r.accepted)
-      return await submitBatch(settings, unaccepted, isNewByMediaId)
+      invalidateBudgetCache()
+      try {
+        return await submitBatch(settings, unaccepted, isNewByMediaId)
+      } finally {
+        invalidateBudgetCache()
+      }
     })
-  const STATUS_BATCH = 100
   const applyStatuses = async (
     batch: ReadonlyArray<Receipt>,
     statuses: typeof Status.Type,
@@ -349,10 +412,42 @@ export function makeRemoteUpload(deps: {
       ),
     )
   }
+  const fetchStatuses = async (
+    settings: Settings,
+    first: Receipt,
+    mediaIds: ReadonlyArray<string>,
+  ): Promise<typeof Status.Type> => {
+    try {
+      return Schema.decodeUnknownSync(Status)(
+        await call(
+          settings,
+          'query',
+          'relay:statusCompact',
+          { deviceId: first.deviceId, mediaIds },
+          first,
+        ),
+      )
+    } catch (error) {
+      if (error instanceof Error && isMissingFunction(error, 'statusCompact')) {
+        return Schema.decodeUnknownSync(Status)(
+          await call(
+            settings,
+            'query',
+            'relay:status',
+            { deviceId: first.deviceId, mediaIds },
+            first,
+          ),
+        )
+      }
+      throw error
+    }
+  }
   const reconcile = () =>
     queue.run(async () => {
       const settings = await deps.getSettings()
-      const rows = (await read()).filter((row) => row.historyOutcome !== 'completed')
+      const rows = (await read()).filter(
+        (row) => row.historyOutcome !== 'completed' && row.historyOutcome !== 'failed',
+      )
       const groups = Map.groupBy(rows, (row) => `${row.deploymentUrl}\n${row.deviceId}`)
       const batches = [...groups.values()].flatMap((group) =>
         Array.from({ length: Math.ceil(group.length / STATUS_BATCH) }, (_, index) =>
@@ -365,14 +460,10 @@ export function makeRemoteUpload(deps: {
         const first = batch?.[0]
         if (!batch || !first) return
         try {
-          const statuses = Schema.decodeUnknownSync(Status)(
-            await call(
-              settings,
-              'query',
-              'relay:status',
-              { deviceId: first.deviceId, mediaIds: batch.map((row) => row.mediaId) },
-              first,
-            ),
+          const statuses = await fetchStatuses(
+            settings,
+            first,
+            batch.map((row) => row.mediaId),
           )
           await applyStatuses(batch, statuses)
         } catch (error) {
@@ -389,30 +480,114 @@ export function makeRemoteUpload(deps: {
   const disconnect = async (): Promise<void> => {
     const settings = await deps.getSettings()
     if (!settings.convexDriveConnected) return
-    await call(settings, 'mutation', 'relay:control', {
-      enabled: false,
-      accepting: false,
-      connected: false,
-    })
+    invalidateBudgetCache()
+    try {
+      await call(settings, 'mutation', 'relay:control', {
+        enabled: false,
+        accepting: false,
+        connected: false,
+      })
+    } finally {
+      invalidateBudgetCache()
+    }
+  }
+  const clearHistoryOutcome = async (mediaIds: ReadonlySet<string>): Promise<void> => {
+    if (mediaIds.size === 0) return
+    const rows = await read()
+    await store.set(
+      rows.map((row) => {
+        if (!mediaIds.has(row.mediaId)) return row
+        const { historyOutcome: _cleared, ...rest } = row
+        return rest
+      }),
+    )
+  }
+  const retryChunkFallback = async (
+    settings: Settings,
+    chunk: ReadonlyArray<Receipt>,
+    retriedIds: Set<string>,
+  ): Promise<void> => {
+    const next = async (idx: number): Promise<void> => {
+      const row = chunk[idx]
+      if (!row) return
+      const retried = await call(
+        settings,
+        'mutation',
+        'relay:retry',
+        { deviceId: row.deviceId, mediaId: row.mediaId },
+        row,
+      )
+      if (retried === true) retriedIds.add(row.mediaId)
+      await next(idx + 1)
+    }
+    await next(0)
+  }
+  const retryGroup = async (
+    settings: Settings,
+    group: ReadonlyArray<Receipt>,
+    retriedIds: Set<string>,
+  ): Promise<void> => {
+    const unaccepted = group.filter((row) => !row.accepted)
+    const created = unaccepted.length > 0 ? await submitBatch(settings, unaccepted, new Map()) : []
+    const newlyCreated = new Set(created)
+    const toRetry = group.filter(
+      (row) => row.historyOutcome === 'failed' || (!row.accepted && !newlyCreated.has(row.mediaId)),
+    )
+    const first = toRetry[0]
+    if (!first) return
+    const chunks = Array.from({ length: Math.ceil(toRetry.length / RETRY_BATCH) }, (_, i) =>
+      toRetry.slice(i * RETRY_BATCH, (i + 1) * RETRY_BATCH),
+    )
+    const runChunk = async (chunkIndex: number): Promise<void> => {
+      const chunk = chunks[chunkIndex]
+      if (!chunk) return
+      const mediaIds = chunk.map((row) => row.mediaId)
+      try {
+        const raw = await call(
+          settings,
+          'mutation',
+          'relay:retryBatch',
+          { deviceId: first.deviceId, mediaIds },
+          first,
+        )
+        for (const id of Schema.decodeUnknownSync(RetriedMediaIds)(raw)) retriedIds.add(id)
+      } catch (error) {
+        if (error instanceof Error && isMissingFunction(error, 'retryBatch')) {
+          await retryChunkFallback(settings, chunk, retriedIds)
+        } else {
+          throw error
+        }
+      }
+      await runChunk(chunkIndex + 1)
+    }
+    await runChunk(0)
   }
   const retry = () =>
     queue.run(async () => {
-      const settings = await deps.getSettings()
-      const rows = (await read()).filter((row) => !row.accepted || row.historyOutcome === 'failed')
-      const retryNext = async (index: number): Promise<void> => {
-        const row = rows[index]
-        if (!row) return
-        if (!row.accepted) await submit(settings, row)
-        await call(
-          settings,
-          'mutation',
-          'relay:retry',
-          { deviceId: row.deviceId, mediaId: row.mediaId },
-          row,
+      invalidateBudgetCache()
+      try {
+        const settings = await deps.getSettings()
+        const rows = (await read()).filter(
+          (row) => !row.accepted || row.historyOutcome === 'failed',
         )
-        await retryNext(index + 1)
+        if (rows.length === 0) return
+        const groups = Map.groupBy(
+          rows,
+          (row) => `${deploymentOrigin(row.deploymentUrl)}\n${row.deviceId}`,
+        )
+        const groupList = [...groups.values()]
+        const retriedIds = new Set<string>()
+        const nextGroup = async (index: number): Promise<void> => {
+          const group = groupList[index]
+          if (!group) return
+          await retryGroup(settings, group, retriedIds)
+          await nextGroup(index + 1)
+        }
+        await nextGroup(0)
+        await clearHistoryOutcome(retriedIds)
+      } finally {
+        invalidateBudgetCache()
       }
-      await retryNext(0)
     })
   const summary = async (): Promise<UploadSummary> => {
     const rows = await read()
@@ -461,16 +636,33 @@ export function makeRemoteUpload(deps: {
     }
     const totals = await Promise.all(
       [...origins.values()].map(async ({ deviceId, deploymentUrl, syncSecret }) => {
-        const result = await call(
-          settings,
-          'query',
-          'relay:budget',
-          { deviceId, day },
-          { deploymentUrl, syncSecret },
-        )
-        return Schema.decodeUnknownSync(
-          Schema.Struct({ bytes: Schema.Number, count: Schema.Number }),
-        )(result)
+        const origin = deploymentOrigin(deploymentUrl)
+        const key = `${origin}\n${deviceId}\n${day}`
+        const cached = budgetCache.get(key)
+        if (cached && Date.now() < cached.expiresAt) return cached.value
+        const existing = budgetInFlight.get(key)
+        if (existing) return await existing
+        const epoch = budgetEpoch
+        const pending = (async () => {
+          try {
+            const result = await call(
+              settings,
+              'query',
+              'relay:budget',
+              { deviceId, day },
+              { deploymentUrl, syncSecret },
+            )
+            const parsed = Schema.decodeUnknownSync(BudgetResult)(result)
+            if (epoch === budgetEpoch) {
+              budgetCache.set(key, { expiresAt: Date.now() + BUDGET_CACHE_TTL_MS, value: parsed })
+            }
+            return parsed
+          } finally {
+            if (epoch === budgetEpoch) budgetInFlight.delete(key)
+          }
+        })()
+        budgetInFlight.set(key, pending)
+        return await pending
       }),
     )
     return totals.reduce(
@@ -481,11 +673,68 @@ export function makeRemoteUpload(deps: {
       { bytes: 0, count: 0 },
     )
   }
-  const probe = async (url: string): Promise<number | null> => {
-    const settings = await deps.getSettings()
-    const result = await call(settings, 'action', 'relayWorker:probe', { sourceUrl: url })
-    return Schema.decodeUnknownSync(Schema.NullOr(Schema.Number))(result)
+  const pendingProbes: PendingProbe[] = []
+  let probeFlushScheduled = false
+  const probeChunk = async (
+    settings: Settings,
+    urls: ReadonlyArray<string>,
+  ): Promise<ReadonlyArray<Option.Option<number>>> => {
+    if (urls.length === 1) {
+      const result = await call(settings, 'action', 'relayWorker:probe', { sourceUrl: urls[0]! })
+      const size = Schema.decodeUnknownSync(ProbeResult)(result)
+      return [size === null ? Option.none() : Option.some(size)]
+    }
+    try {
+      const raw = await call(settings, 'action', 'relayWorker:probeBatch', { sourceUrls: urls })
+      const decoded = Schema.decodeUnknownSync(BatchProbeResult)(raw)
+      if (decoded.length !== urls.length) throw new Error('Invalid batch probe response')
+      return decoded.map((size) => (size === null ? Option.none() : Option.some(size)))
+    } catch (error) {
+      if (error instanceof Error && isMissingFunction(error, 'probeBatch')) {
+        return await Promise.all(
+          urls.map(async (url) => {
+            const single = await call(settings, 'action', 'relayWorker:probe', { sourceUrl: url })
+            const size = Schema.decodeUnknownSync(ProbeResult)(single)
+            return size === null ? Option.none() : Option.some(size)
+          }),
+        )
+      }
+      throw error
+    }
   }
+  const flushProbes = async (): Promise<void> => {
+    probeFlushScheduled = false
+    const batch = pendingProbes.splice(0)
+    if (batch.length === 0) return
+    try {
+      const settings = await deps.getSettings()
+      const uniqueUrls = [...new Set(batch.map((entry) => entry.url))]
+      const chunks = Array.from({ length: Math.ceil(uniqueUrls.length / PROBE_BATCH) }, (_, i) =>
+        uniqueUrls.slice(i * PROBE_BATCH, (i + 1) * PROBE_BATCH),
+      )
+      const chunkResults = await Promise.all(chunks.map((chunk) => probeChunk(settings, chunk)))
+      const byUrl = new Map<string, Option.Option<number>>()
+      for (let c = 0; c < chunks.length; c++) {
+        const chunk = chunks[c]!
+        const sizes = chunkResults[c]!
+        for (let i = 0; i < chunk.length; i++) byUrl.set(chunk[i]!, sizes[i]!)
+      }
+      for (const entry of batch) entry.resolve(byUrl.get(entry.url) ?? Option.none())
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error))
+      for (const entry of batch) entry.reject(failure)
+    }
+  }
+  const probe = async (url: string): Promise<number | null> =>
+    Option.getOrNull(
+      await new Promise<Option.Option<number>>((resolve, reject) => {
+        pendingProbes.push({ url, resolve, reject })
+        if (!probeFlushScheduled) {
+          probeFlushScheduled = true
+          queueMicrotask(() => void flushProbes())
+        }
+      }),
+    )
   return {
     budget,
     summary,

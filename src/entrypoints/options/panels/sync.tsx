@@ -79,6 +79,9 @@ const styles = stylex.create({
   },
 })
 
+const ACTIVE_POLL_MS = 2000
+const IDLE_POLL_MS = 15_000
+
 const RelaySetup = Schema.Struct({
   available: Schema.Boolean,
   reason: Schema.NullOr(Schema.String),
@@ -124,11 +127,75 @@ const retryUploads = async (): Promise<void> => {
   await browser.runtime.sendMessage({ _tag: 'CloudRetryRequest' }).catch(() => {})
 }
 
+export function useCloudStatusPolling(uploadOn: boolean): Option.Option<CloudUploadStatus> {
+  const [status, setStatus] = useState<Option.Option<CloudUploadStatus>>(Option.none())
+  const [statusFor, setStatusFor] = useState(uploadOn)
+  if (statusFor !== uploadOn) {
+    setStatusFor(uploadOn)
+    setStatus(Option.none())
+  }
+  useEffect(() => {
+    if (!uploadOn) return undefined
+    let disposed = false
+    let inFlight = false
+    let delayMs = IDLE_POLL_MS
+    let timer: Option.Option<ReturnType<typeof setTimeout>> = Option.none()
+    const clearTimer = (): void => {
+      if (Option.isSome(timer)) {
+        clearTimeout(timer.value)
+        timer = Option.none()
+      }
+    }
+    const schedule = (): void => {
+      clearTimer()
+      if (disposed || document.hidden) return
+      timer = Option.some(
+        setTimeout(() => {
+          void poll()
+        }, delayMs),
+      )
+    }
+    const poll = async (): Promise<void> => {
+      if (disposed || document.hidden || inFlight) return
+      clearTimer()
+      inFlight = true
+      try {
+        const s = await browser.runtime.sendMessage({ _tag: 'CloudStatusRequest' })
+        if (disposed) return
+        const decoded = decodeCloudUploadStatus(s)
+        setStatus(decoded)
+        const active = Option.exists(
+          decoded,
+          (value) => value.summary.pending > 0 || value.summary.uploading > 0,
+        )
+        delayMs = active ? ACTIVE_POLL_MS : IDLE_POLL_MS
+      } catch {
+        delayMs = IDLE_POLL_MS
+      } finally {
+        inFlight = false
+        schedule()
+      }
+    }
+    const onVisibilityChange = (): void => {
+      if (document.hidden) clearTimer()
+      else void poll()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    if (!document.hidden) void poll()
+    return () => {
+      disposed = true
+      clearTimer()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [uploadOn])
+  return status
+}
+
 export function SyncPanel({ settings, update, reload }: PanelProps) {
   const redirectUrl = readRedirectUrl()
   const [testingSync, setTestingSync] = useState(false)
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null)
-  const [cloudStatus, setCloudStatus] = useState<CloudUploadStatus | null>(null)
+  const cloudStatus = useCloudStatusPolling(settings.cloudUploadEnabled)
   const [connecting, setConnecting] = useState<CloudProviderId | 'none'>('none')
   const [connectMsg, setConnectMsg] = useState('')
   const [relaySetup, setRelaySetup] = useState<typeof RelaySetup.Type | null>(null)
@@ -187,25 +254,6 @@ export function SyncPanel({ settings, update, reload }: PanelProps) {
       .then((s) => setSyncStatus(Option.getOrNull(decodeSyncStatus(s))))
       .catch(() => {})
   }, [cloudOn])
-
-  const uploadOn = settings.cloudUploadEnabled
-  const [cloudStatusFor, setCloudStatusFor] = useState(uploadOn)
-  if (cloudStatusFor !== uploadOn) {
-    setCloudStatusFor(uploadOn)
-    setCloudStatus(null)
-  }
-  useEffect(() => {
-    if (!uploadOn) return undefined
-    const poll = (): void => {
-      void browser.runtime
-        .sendMessage({ _tag: 'CloudStatusRequest' })
-        .then((s) => setCloudStatus(Option.getOrNull(decodeCloudUploadStatus(s))))
-        .catch(() => {})
-    }
-    poll()
-    const handle = setInterval(poll, 2000)
-    return () => clearInterval(handle)
-  }, [uploadOn])
 
   const testConvexConnection = async (): Promise<void> => {
     setTestingSync(true)
@@ -366,17 +414,17 @@ export function SyncPanel({ settings, update, reload }: PanelProps) {
             {connectMsg && (
               <p {...stylex.props(styles.statusText, styles.colorMuted)}>{connectMsg}</p>
             )}
-            {cloudStatus && (
+            {Option.isSome(cloudStatus) && (
               <div {...stylex.props(styles.headerRow)}>
                 <p
                   {...stylex.props(
                     styles.statusText,
-                    cloudStatus.lastError ? styles.colorDestructive : styles.colorMuted,
+                    cloudStatus.value.lastError ? styles.colorDestructive : styles.colorMuted,
                   )}
                 >
-                  {cloudStatus.lastError ?? describeUploadSummary(cloudStatus.summary)}
+                  {cloudStatus.value.lastError ?? describeUploadSummary(cloudStatus.value.summary)}
                 </p>
-                {(cloudStatus.summary.dead > 0 || cloudStatus.summary.failed > 0) && (
+                {(cloudStatus.value.summary.dead > 0 || cloudStatus.value.summary.failed > 0) && (
                   <Button
                     type="button"
                     variant="outline"

@@ -6,13 +6,16 @@ import {
   internalMutation,
   internalQuery,
   type MutationCtx,
+  type QueryCtx,
 } from './_generated/server'
 import type { Doc, Id } from './_generated/dataModel'
 import { assertSecret } from './auth'
 import {
   LEASE_MS,
+  compactJob,
   limits,
   publicJob,
+  relayBatchItem,
   relayDoc,
   relayInput,
   type RelayInputItem,
@@ -270,12 +273,22 @@ async function submitBatchCore(
 }
 
 export const submitBatch = mutation({
-  args: { secret: v.string(), items: v.array(v.object(relayInput)) },
+  args: {
+    secret: v.string(),
+    deviceId: v.optional(v.string()),
+    items: v.array(v.object(relayBatchItem)),
+  },
   returns: v.array(
     v.object({ mediaId: v.string(), id: v.id('relay_jobs'), created: v.boolean() }),
   ),
-  handler: async (ctx, { secret, items }) => {
-    return await submitBatchCore(ctx, secret, items)
+  handler: async (ctx, { secret, deviceId, items }) => {
+    assertSecret(secret)
+    const resolved = items.map((item) => {
+      const resolvedDeviceId = item.deviceId ?? deviceId
+      if (!resolvedDeviceId) throw new Error('Invalid relay metadata')
+      return { ...item, deviceId: resolvedDeviceId }
+    })
+    return await submitBatchCore(ctx, secret, resolved)
   },
 })
 
@@ -303,41 +316,95 @@ export const budget = query({
   },
 })
 
+async function loadJobsByMediaIds(
+  ctx: QueryCtx,
+  deviceId: string,
+  mediaIds: ReadonlyArray<string>,
+) {
+  if (mediaIds.length > 100) throw new Error('At most 100 status requests')
+  const rows = await Promise.all(
+    mediaIds.map((mediaId) =>
+      ctx.db
+        .query('relay_jobs')
+        .withIndex('by_device_media', (q) => q.eq('deviceId', deviceId).eq('mediaId', mediaId))
+        .unique(),
+    ),
+  )
+  return rows.flatMap((row) => (row ? [row] : []))
+}
+
 export const status = query({
   args: { secret: v.string(), deviceId: v.string(), mediaIds: v.array(v.string()) },
   returns: v.array(publicJob),
   handler: async (ctx, { secret, deviceId, mediaIds }) => {
     assertSecret(secret)
-    if (mediaIds.length > 100) throw new Error('At most 100 status requests')
-    const rows = await Promise.all(
-      mediaIds.map((mediaId) =>
-        ctx.db
-          .query('relay_jobs')
-          .withIndex('by_device_media', (q) => q.eq('deviceId', deviceId).eq('mediaId', mediaId))
-          .unique(),
-      ),
-    )
-    return rows.flatMap((row) => (row ? [visible(row)] : []))
+    const rows = await loadJobsByMediaIds(ctx, deviceId, mediaIds)
+    return rows.map(visible)
   },
 })
+
+export const statusCompact = query({
+  args: { secret: v.string(), deviceId: v.string(), mediaIds: v.array(v.string()) },
+  returns: v.array(compactJob),
+  handler: async (ctx, { secret, deviceId, mediaIds }) => {
+    assertSecret(secret)
+    const rows = await loadJobsByMediaIds(ctx, deviceId, mediaIds)
+    return rows.map((row) => ({ mediaId: row.mediaId, status: row.status, at: row.at }))
+  },
+})
+
+async function retryBatchCore(
+  ctx: MutationCtx,
+  secret: string,
+  deviceId: string,
+  mediaIds: ReadonlyArray<string>,
+): Promise<Array<string>> {
+  assertSecret(secret)
+  if (mediaIds.length === 0) return []
+  if (mediaIds.length > MAX_BATCH_ITEMS) throw new Error('Batch exceeds 200 items limit')
+  const c = await controls(ctx)
+  if (!c.connected || !c.enabled) return []
+  const now = Date.now()
+  const uniqueIds = [...new Set(mediaIds)]
+  const jobs = await Promise.all(
+    uniqueIds.map((mediaId) =>
+      ctx.db
+        .query('relay_jobs')
+        .withIndex('by_device_media', (q) => q.eq('deviceId', deviceId).eq('mediaId', mediaId))
+        .unique(),
+    ),
+  )
+  const eligible = jobs.filter(
+    (job): job is Doc<'relay_jobs'> =>
+      job !== null &&
+      job.status === 'failed' &&
+      job.epoch === c.epoch &&
+      now - job.acceptedAt < job.maxElapsedMs &&
+      job.failures < job.maxRetries,
+  )
+  await Promise.all(
+    eligible.map(async (job) => {
+      await ctx.db.patch(job._id, { status: 'queued', error: undefined, nextAt: now })
+      await ctx.scheduler.runAfter(0, worker, { id: job._id })
+    }),
+  )
+  return eligible.map((job) => job.mediaId)
+}
 
 export const retry = mutation({
   args: { secret: v.string(), deviceId: v.string(), mediaId: v.string() },
   returns: v.boolean(),
   handler: async (ctx, { secret, deviceId, mediaId }) => {
-    assertSecret(secret)
-    const job = await ctx.db
-      .query('relay_jobs')
-      .withIndex('by_device_media', (q) => q.eq('deviceId', deviceId).eq('mediaId', mediaId))
-      .unique()
-    const c = await controls(ctx)
-    if (!job || job.status !== 'failed' || !c.connected || !c.enabled || job.epoch !== c.epoch)
-      return false
-    if (Date.now() - job.acceptedAt >= job.maxElapsedMs || job.failures >= job.maxRetries)
-      return false
-    await ctx.db.patch(job._id, { status: 'queued', error: undefined, nextAt: Date.now() })
-    await ctx.scheduler.runAfter(0, worker, { id: job._id })
-    return true
+    const retried = await retryBatchCore(ctx, secret, deviceId, [mediaId])
+    return retried.includes(mediaId)
+  },
+})
+
+export const retryBatch = mutation({
+  args: { secret: v.string(), deviceId: v.string(), mediaIds: v.array(v.string()) },
+  returns: v.array(v.string()),
+  handler: async (ctx, { secret, deviceId, mediaIds }) => {
+    return await retryBatchCore(ctx, secret, deviceId, mediaIds)
   },
 })
 

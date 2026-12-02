@@ -397,3 +397,89 @@ it('yields safely when approaching deadline and resumes remaining chunks on next
     expect.objectContaining({ status: 'completed', offset: source.length, fileId: 'stable-file' }),
   ])
 })
+
+it('skips redundant Drive GETs on fresh upload when PUT returns matching id and size, falling back when incomplete', async () => {
+  const t = convexTest(schema, modules)
+  const driveGetUrls: string[] = []
+  let returnIncompletePut = false
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (url.includes('oauth2.googleapis.com')) return Response.json({ access_token: 'access' })
+    if (url.includes('generateIds')) return Response.json({ ids: ['stable-file'] })
+    if (url.includes('/drive/v3/files/stable-file')) {
+      driveGetUrls.push(url)
+      return Response.json({ id: 'stable-file', size: '4', trashed: false })
+    }
+    if (url.includes('pbs.twimg.com'))
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        headers: { 'Content-Length': '4', ETag: '"v1"' },
+      })
+    if (init.method === 'POST')
+      return new Response(null, {
+        headers: {
+          Location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=private',
+        },
+      })
+    if (init.method === 'PUT')
+      return returnIncompletePut
+        ? new Response(null, { status: 200 })
+        : Response.json({ id: 'stable-file', size: '4' })
+    throw new Error(`Unexpected request: ${url}`)
+  })
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const first = await t.mutation(submit, { ...input, mediaId: 'fast-path' })
+  await t.action(run, { id: first.id })
+  expect(driveGetUrls).toHaveLength(0)
+
+  returnIncompletePut = true
+  const second = await t.mutation(submit, { ...input, mediaId: 'fallback-path' })
+  await t.action(run, { id: second.id })
+  expect(driveGetUrls).toHaveLength(1)
+  expect(
+    await t.query(status, { secret, deviceId: 'device', mediaIds: ['fast-path', 'fallback-path'] }),
+  ).toEqual([
+    expect.objectContaining({ mediaId: 'fast-path', status: 'completed', offset: 4 }),
+    expect.objectContaining({ mediaId: 'fallback-path', status: 'completed', offset: 4 }),
+  ])
+})
+
+it('probes deduplicated URLs in relayWorker:probeBatch with a single admission check', async () => {
+  const t = convexTest(schema, modules)
+  const probeBatch = makeFunctionReference<
+    'action',
+    { secret: string; sourceUrls: string[] },
+    Array<number | null>
+  >('relayWorker:probeBatch')
+  const headCalls: string[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (init.method === 'HEAD') {
+      headCalls.push(url)
+      if (url.endsWith('a.jpg')) return new Response(null, { status: 200, headers: { 'Content-Length': '1234' } })
+      return new Response(null, { status: 404 })
+    }
+    throw new Error(`Unexpected request: ${url}`)
+  })
+
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const sizes = await t.action(probeBatch, {
+    secret,
+    sourceUrls: [
+      'https://pbs.twimg.com/media/a.jpg',
+      'https://pbs.twimg.com/media/missing.jpg',
+      'https://pbs.twimg.com/media/a.jpg',
+    ],
+  })
+  expect(sizes).toEqual([1234, null, 1234])
+  expect(headCalls).toEqual([
+    'https://pbs.twimg.com/media/a.jpg',
+    'https://pbs.twimg.com/media/missing.jpg',
+  ])
+
+  await expect(
+    t.action(probeBatch, { secret, sourceUrls: ['https://127.0.0.1/private.jpg'] }),
+  ).rejects.toThrow(/Unsafe/)
+
+  await t.mutation(control, { secret, enabled: true, accepting: false, connected: true })
+  await expect(
+    t.action(probeBatch, { secret, sourceUrls: ['https://pbs.twimg.com/media/a.jpg'] }),
+  ).rejects.toThrow(/admission/)
+})

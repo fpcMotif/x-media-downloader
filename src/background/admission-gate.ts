@@ -78,8 +78,12 @@ export function makeAdmissionGate(deps: {
         (i) => !remoteOwned.has(i.id) && freeReason(i, filter, savedMediaIds) === null,
       )
       let cursor = 0
+      const usingRemoteProbe = remoteExecution && deps.remoteSizeProbe !== undefined
+      const workerCount = usingRemoteProbe
+        ? targets.length
+        : Math.min(PROBE_CONCURRENCY, targets.length)
       await Promise.all(
-        Array.from({ length: Math.min(PROBE_CONCURRENCY, targets.length) }, async () => {
+        Array.from({ length: workerCount }, async () => {
           // oxlint-disable no-await-in-loop -- each worker IS one lane of the parallel pool
           for (;;) {
             const target = targets[cursor++]

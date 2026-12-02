@@ -240,3 +240,111 @@ it('authenticates and durably accepts bulk item submissions in a single mutation
     { bytes: 600, count: 3 },
   )
 })
+
+it('accepts top-level deviceId in relay:submitBatch without per-item deviceId', async () => {
+  const t = convexTest(schema, modules)
+  const submitBatch = makeFunctionReference<'mutation'>('relay:submitBatch')
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const { secret: _s, deviceId: _d, ...compactItem } = input
+  const results = await t.mutation(submitBatch, {
+    secret,
+    deviceId: 'device',
+    items: [
+      { ...compactItem, mediaId: 'compact-1' },
+      { ...compactItem, mediaId: 'compact-2' },
+    ],
+  })
+  expect(results).toEqual([
+    expect.objectContaining({ mediaId: 'compact-1', created: true }),
+    expect.objectContaining({ mediaId: 'compact-2', created: true }),
+  ])
+  await expect(
+    t.mutation(submitBatch, { secret, items: [{ ...compactItem, mediaId: 'missing-device' }] }),
+  ).rejects.toThrow(/Invalid relay metadata/)
+})
+
+it('returns minimal fields from relay:statusCompact and validates limits', async () => {
+  const t = convexTest(schema, modules)
+  const statusCompact = makeFunctionReference<'query'>('relay:statusCompact')
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  await t.mutation(submit, input)
+  const compact = await t.query(statusCompact, {
+    secret,
+    deviceId: input.deviceId,
+    mediaIds: ['image', 'missing'],
+  })
+  expect(compact).toHaveLength(1)
+  expect(Object.keys(compact[0]!).sort()).toEqual(['at', 'mediaId', 'status'])
+  expect(compact[0]).toMatchObject({ mediaId: 'image', status: 'queued' })
+  await expect(
+    t.query(statusCompact, { secret: 'wrong', deviceId: input.deviceId, mediaIds: ['image'] }),
+  ).rejects.toThrow(/secret/)
+  await expect(
+    t.query(statusCompact, {
+      secret,
+      deviceId: input.deviceId,
+      mediaIds: Array.from({ length: 101 }, (_, idx) => `m-${idx}`),
+    }),
+  ).rejects.toThrow(/100/)
+})
+
+it('retries eligible failed jobs in one relay:retryBatch mutation', async () => {
+  const t = convexTest(schema, modules)
+  const retryBatch = makeFunctionReference<'mutation'>('relay:retryBatch')
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const j1 = await t.mutation(submit, { ...input, mediaId: 'r1' })
+  const j2 = await t.mutation(submit, { ...input, mediaId: 'r2' })
+  const j3 = await t.mutation(submit, { ...input, mediaId: 'r3' })
+
+  for (const id of [j1.id, j2.id]) {
+    const owner = await t.mutation(claim, { id })
+    await t.mutation(checkpoint, {
+      id,
+      fence: owner?.fence,
+      progress,
+      release: true,
+      completed: false,
+      permanent: true,
+      error: 'Permanent failure',
+    })
+  }
+  for (let i = 0; i < 3; i++) {
+    const owner = await t.mutation(claim, { id: j3.id })
+    await t.mutation(checkpoint, {
+      id: j3.id,
+      fence: owner?.fence,
+      progress,
+      release: true,
+      completed: false,
+      error: 'Exhausted',
+    })
+    vi.setSystemTime(Date.now() + 30_000)
+  }
+
+  await expect(
+    t.mutation(retryBatch, { secret: 'wrong', deviceId: 'device', mediaIds: ['r1'] }),
+  ).rejects.toThrow(/secret/)
+
+  const retried = await t.mutation(retryBatch, {
+    secret,
+    deviceId: 'device',
+    mediaIds: ['r1', 'r2', 'r3', 'r1', 'missing'],
+  })
+  expect(retried).toEqual(['r1', 'r2'])
+
+  const statusCompact = makeFunctionReference<
+    'query',
+    { secret: string; deviceId: string; mediaIds: string[] },
+    Array<{ mediaId: string; status: string; at: number }>
+  >('relay:statusCompact')
+  const compact = await t.query(statusCompact, {
+    secret,
+    deviceId: 'device',
+    mediaIds: ['r1', 'r2', 'r3'],
+  })
+  expect(compact.map((row) => ({ mediaId: row.mediaId, status: row.status }))).toEqual([
+    { mediaId: 'r1', status: 'queued' },
+    { mediaId: 'r2', status: 'queued' },
+    { mediaId: 'r3', status: 'failed' },
+  ])
+})

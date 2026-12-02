@@ -17,6 +17,20 @@ export const relayInput = {
   budgetDay: v.string(),
   estimatedBytes: v.number(),
 }
+export const relayBatchItem = {
+  deviceId: v.optional(v.string()),
+  mediaId: v.string(),
+  sourceUrl: v.string(),
+  path: v.string(),
+  contentType: v.string(),
+  budgetDay: v.string(),
+  estimatedBytes: v.number(),
+}
+export const compactJob = v.object({
+  mediaId: v.string(),
+  status: relayState,
+  at: v.number(),
+})
 export interface RelayInputItem {
   readonly deviceId: string
   readonly mediaId: string
