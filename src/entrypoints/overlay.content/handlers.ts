@@ -34,6 +34,7 @@ import {
 } from '@/packages/clear/clearer'
 import type { makeDetectionStore } from '../../core/adapters/detection-store'
 import { inlineDataPayloads } from '../../core/adapters/meta-shared/inline-data'
+import { xInlineDataPayloads } from '../../core/adapters/x/inline-data'
 import type { ClickGuard } from '@/packages/clear/click-guard'
 import type { MutationWitness } from '@/packages/clear/mutation-witness'
 import type { ReleaseThrottle } from '@/packages/clear/throttle'
@@ -1345,17 +1346,17 @@ const isMetaInlinePlatform = (platform: Platform): boolean =>
   platform === 'instagram' || platform === 'threads'
 
 export function replayInlineData(deps: InlineReplayDeps): InlineReplayResult {
-  if (!isMetaInlinePlatform(deps.platform)) return { payloads: 0, landed: 0 }
-  const bodies = inlineDataPayloads(deps.document.scripts)
+  const bodies =
+    deps.platform === 'x'
+      ? xInlineDataPayloads(deps.document.scripts)
+      : inlineDataPayloads(deps.document.scripts).map((body) => ({ path: 'inline:document', body }))
   if (import.meta.env.DEV)
     console.debug(
       `[XMD] inline-data replay · ${deps.platform} · ${bodies.length} candidate script(s)`,
     )
   const before = deps.storeCount()
-  for (const body of bodies) {
-    deps.document.dispatchEvent(
-      new CustomEvent('xmd:media-response', { detail: { path: 'inline:document', body } }),
-    )
+  for (const { path, body } of bodies) {
+    deps.document.dispatchEvent(new CustomEvent('xmd:media-response', { detail: { path, body } }))
   }
   return { payloads: bodies.length, landed: Math.max(0, deps.storeCount() - before) }
 }

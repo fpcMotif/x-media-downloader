@@ -101,7 +101,8 @@ export function extFromImgUrl(url: string): string {
  *  is `visibility:hidden` with no `poster` (its `currentSrc` is a `blob:` MSE url),
  *  so it never appears in `elementsFromPoint`; the grabbable poster lives on a
  *  hidden sibling `…_video_thumb…` `<img>` inside the same container. */
-export const VIDEO_PLAYER_SEL = '[data-testid="videoPlayer"], [data-testid="videoComponent"]'
+export const VIDEO_PLAYER_SEL =
+  '[data-testid="videoPlayer"], [data-testid="videoComponent"], html[data-app-version] [data-press-control]:has(video), html[data-app-version] div.relative.isolate:has(video), html[data-app-version] [data-press-control]:has(img[src*="_video_thumb"])'
 
 /**
  * The grabbable poster URL for an X `<video>` — its own `poster` if that is a

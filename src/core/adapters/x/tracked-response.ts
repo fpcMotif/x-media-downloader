@@ -17,7 +17,34 @@ const MEDIA_OPS = [
   'ListTweetsTimeline',
   'Likes',
   'Bookmarks',
+  'HomeLatestTimelineQuery',
+  'BookmarkTimeline',
+  'likesQuery',
+  'UserVideoTimeline',
+  'UserOriginalsTimeline',
+  'SearchByRawQuery',
+  'tweetMediaQuery',
+  'tweetMediaViewerQuery',
+  'listTweetsQuery',
+  'bookmarkSearchQuery',
+  'bookmarkFolderPagesQuery',
 ] as const
+
+export function graphqlOperation(url: string): string {
+  try {
+    const parsed = new URL(url, 'https://x.com')
+    const legacy =
+      (parsed.hostname === 'x.com' || parsed.hostname === 'twitter.com') &&
+      parsed.pathname.startsWith('/i/api/graphql/')
+    const current =
+      (parsed.hostname === 'api.x.com' || url.startsWith('/graphql/')) &&
+      parsed.pathname.startsWith('/graphql/')
+    if (!legacy && !current) return ''
+    return parsed.pathname.slice(parsed.pathname.lastIndexOf('/') + 1)
+  } catch {
+    return ''
+  }
+}
 
 /**
  * True for an X GraphQL request whose response may contain tweet media. The
@@ -32,6 +59,6 @@ export function isGraphqlMediaUrl(
   requestHeaders?: Readonly<Record<string, string>>,
 ): boolean {
   void requestHeaders
-  if (!url.includes('/i/api/graphql/')) return false
-  return MEDIA_OPS.some((op) => url.includes(`/${op}`))
+  const operation = graphqlOperation(url)
+  return MEDIA_OPS.some((op) => op === operation)
 }

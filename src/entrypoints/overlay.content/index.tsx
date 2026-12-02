@@ -306,8 +306,10 @@ const freshTimelineHasMember = (
 // response shape does. Caller (`handleMediaResponse`) gates this to X only.
 const trackFreshListMembership = (path: string, json: JsonValue): void => {
   try {
-    if (path.endsWith('/Bookmarks')) freshBookmarksIds = timelineTweetIds(json)
-    else if (path.endsWith('/Likes')) freshLikesIds = timelineTweetIds(json)
+    if (path.endsWith('/Bookmarks') || path.endsWith('/BookmarkTimeline'))
+      freshBookmarksIds = timelineTweetIds(json)
+    else if (path.endsWith('/Likes') || path.endsWith('/likesQuery'))
+      freshLikesIds = timelineTweetIds(json)
   } catch {
     /* the watchdog degrades to freshTimeline=unknown; never break the page */
   }
@@ -1775,7 +1777,10 @@ export default defineContentScript({
         }
         return
       }
-      const source: Source = path.includes('/TweetDetail') ? 'tweetDetail' : 'timeline'
+      const source: Source =
+        path.endsWith('/TweetDetail') || path.endsWith('/TweetResultByRestId')
+          ? 'tweetDetail'
+          : 'timeline'
       try {
         const records = harvestTweets(json, {
           source,
@@ -1992,13 +1997,22 @@ export default defineContentScript({
     // through the identical, already-tested JSON.parse → detect →
     // registerPostCode path — no separate ingestion code to maintain. SPA
     // route changes after this are already teed live, so this is a one-shot,
-    // not a MutationObserver. Instagram/Threads-only: X embeds no media JSON in
-    // document scripts, so there is nothing to replay there.
+    // not a MutationObserver. x-web also embeds its first Relay page in scripts.
     replayInlineData({
       platform: adapter.platform,
       document,
       storeCount: () => store.count,
     })
+    if (adapter.platform === 'x' && document.readyState !== 'complete') {
+      ctx.addEventListener(
+        window,
+        'load',
+        () => {
+          replayInlineData({ platform: adapter.platform, document, storeCount: () => store.count })
+        },
+        { once: true },
+      )
+    }
 
     // Don't lose a sub-debounce batch when the tab is navigated away or unloaded.
     ctx.addEventListener(window, 'pagehide', flushCaptures)

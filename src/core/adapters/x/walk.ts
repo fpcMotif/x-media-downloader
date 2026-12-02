@@ -16,6 +16,10 @@ export type Author = { handle: string; name?: string; userId?: string }
 export const NESTED_TWEET_KEYS: ReadonlySet<string> = new Set([
   'quoted_status_result',
   'retweeted_status_result',
+  'quoted_tweet_results',
+  'nested_quoted_tweet_results',
+  'reply_to_results',
+  'reply_to_user_results',
 ])
 
 /** `n`'s `handle`/`legacy` when `n` is a `core.user_results.result` node — i.e.
@@ -25,7 +29,7 @@ export const NESTED_TWEET_KEYS: ReadonlySet<string> = new Set([
  *  never has to re-check `screen_name`'s type to read `name`/`rest_id` from the
  *  same subtree. */
 const userResultAuthor = (n: JsonObject): { handle: string; legacy: JsonObject } | undefined => {
-  const legacy = n['legacy']
+  const legacy = isJsonObject(n['legacy']) ? n['legacy'] : n['core']
   if (!isJsonObject(legacy)) return undefined
   const screenName = legacy['screen_name']
   return isJsonString(screenName) ? { handle: screenName, legacy } : undefined
@@ -77,6 +81,7 @@ export function findAuthor(node: JsonValue): Author {
  *  has `rest_id` + `legacy`. */
 const tweetLegacy = (n: JsonObject): JsonObject | null => {
   const legacy = n['legacy']
+  if (n['__typename'] === 'Tweet') return isJsonObject(legacy) ? legacy : {}
   return isJsonObject(legacy) && !isJsonString(legacy['screen_name']) ? legacy : null
 }
 
@@ -103,13 +108,17 @@ const isRawMedia = (v: JsonValue): v is JsonObject & RawMedia => {
     (type === 'photo' || type === 'video' || type === 'animated_gif') &&
     isJsonString(v['media_url_https']) &&
     (v['id_str'] === undefined || isJsonString(v['id_str'])) &&
+    (v['original_info'] === undefined ||
+      (isJsonObject(v['original_info']) &&
+        isJsonNumber(v['original_info']['width']) &&
+        isJsonNumber(v['original_info']['height']))) &&
     isVideoInfo(v['video_info'])
   )
 }
 
-const mediaOf = (legacy: JsonObject): RawMedia[] => {
+const mediaOf = (node: JsonObject, legacy: JsonObject): RawMedia[] => {
   const ee = legacy['extended_entities']
-  const media = isJsonObject(ee) ? ee['media'] : undefined
+  const media = node['media_entities2'] ?? (isJsonObject(ee) ? ee['media'] : undefined)
   return Array.isArray(media) ? media.filter(isRawMedia) : []
 }
 
@@ -149,7 +158,7 @@ export function forEachTweetNode(
         tweetId: tweetIdOf(node, legacy),
         handle: author.handle,
         author,
-        mediaRaw: mediaOf(legacy),
+        mediaRaw: mediaOf(node, legacy),
       })
     }
     for (const v of Object.values(node)) walk(v)
