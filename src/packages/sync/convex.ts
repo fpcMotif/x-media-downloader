@@ -191,6 +191,18 @@ function expectStringArray(
   )
 }
 
+function queryAmong(
+  port: ConvexPort,
+  path: 'sync:downloadedAmong' | 'sync:downloadedMediaIdsAmong',
+  key: 'tweetIds' | 'mediaIds',
+  secret: string,
+  ids: ReadonlyArray<string>,
+): Effect.Effect<string[], ConvexMutationError, FetchService> {
+  const uniqueIds = [...new Set(ids)]
+  if (uniqueIds.length === 0) return Effect.succeed([])
+  return expectStringArray(port.query(path, { secret, [key]: uniqueIds }))
+}
+
 /**
  * Ask the deployment which of `tweetIds` have already been downloaded. Shapes the
  * `sync:downloadedAmong` query call and narrows the envelope value to `string[]`.
@@ -200,7 +212,7 @@ export function queryDownloadedAmong(
   secret: string,
   tweetIds: string[],
 ): Effect.Effect<string[], ConvexMutationError, FetchService> {
-  return expectStringArray(port.query('sync:downloadedAmong', { secret, tweetIds }))
+  return queryAmong(port, 'sync:downloadedAmong', 'tweetIds', secret, tweetIds)
 }
 
 /**
@@ -214,5 +226,5 @@ export function queryDownloadedMediaIdsAmong(
   secret: string,
   mediaIds: string[],
 ): Effect.Effect<string[], ConvexMutationError, FetchService> {
-  return expectStringArray(port.query('sync:downloadedMediaIdsAmong', { secret, mediaIds }))
+  return queryAmong(port, 'sync:downloadedMediaIdsAmong', 'mediaIds', secret, mediaIds)
 }

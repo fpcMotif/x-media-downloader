@@ -23,6 +23,15 @@ const query = queryGeneric as QueryBuilder<DataModel, 'public'>
 const event = v.object(syncEventFields)
 type SyncEvent = Infer<typeof event>
 
+const wireEvent = v.object({
+  eventId: v.optional(syncEventFields.eventId),
+  kind: syncEventFields.kind,
+  requestId: syncEventFields.requestId,
+  deviceId: v.optional(syncEventFields.deviceId),
+  at: syncEventFields.at,
+  media: syncEventFields.media,
+})
+
 // A stored `sync_events` row as returned by reads (the table doc plus Convex's
 // system fields). Used for the `recentEvents` return validator.
 const syncEventDoc = v.object({
@@ -74,12 +83,29 @@ async function materializeState(ctx: Ctx, e: SyncEvent): Promise<void> {
  * URL alone never authorizes an insert.
  */
 export const recordEvents = mutation({
-  args: { events: v.array(event), secret: v.string() },
+  args: {
+    events: v.array(wireEvent),
+    secret: v.string(),
+    deviceId: v.optional(v.string()),
+  },
   returns: v.object({ received: v.number(), inserted: v.number() }),
-  handler: async (ctx, { events, secret }) => {
+  handler: async (ctx, { events, secret, deviceId: batchDeviceId }) => {
     assertSecret(secret)
     let inserted = 0
-    for (const e of events) {
+    for (const raw of events) {
+      const deviceId = raw.deviceId ?? batchDeviceId
+      if (deviceId === undefined) {
+        throw new Error('recordEvents: event missing deviceId')
+      }
+      const eventId = raw.eventId ?? `${deviceId}/${raw.requestId}/${raw.kind}`
+      const e: SyncEvent = {
+        eventId,
+        kind: raw.kind,
+        requestId: raw.requestId,
+        deviceId,
+        at: raw.at,
+        ...(raw.media !== undefined ? { media: raw.media } : {}),
+      }
       const seen = await ctx.db
         .query('sync_events')
         .withIndex('by_event_id', (q) => q.eq('eventId', e.eventId))

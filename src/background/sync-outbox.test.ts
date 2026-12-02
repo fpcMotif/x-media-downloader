@@ -16,7 +16,7 @@ import {
   type Settings,
 } from '@/packages/schema'
 import { append, decodeOutbox, emptyOutbox, type OutboxState } from '@/packages/sync/outbox'
-import { outcomeEvent } from '@/packages/sync/events'
+import { outcomeEvent, queuedEvent, type SyncEvent } from '@/packages/sync/events'
 import type { SyncStatus } from '@/packages/sync/status'
 
 // The Cloud Sync outbox SHELL (ADR-0009/0005/0017) through its injected seams. The
@@ -304,5 +304,117 @@ describe('clearOutbox / getSyncStatus', () => {
   it('getSyncStatus reads the status store', async () => {
     const status = fakeStore<SyncStatus | null>({ ok: true, detail: 'ok', pending: 3 })
     expect(await makeSO({ status }).getSyncStatus()).toEqual({ ok: true, detail: 'ok', pending: 3 })
+  })
+})
+
+const testMediaItem = (id: string) => ({
+  id,
+  platform: 'x' as const,
+  postId: `post-${id}`,
+  author: 'alice',
+  type: 'photo' as const,
+  url: `https://pbs.twimg.com/media/${id}`,
+  ext: 'jpg',
+  index: 0,
+})
+
+describe('coalescing & wire compaction', () => {
+  it('coalesces rapid queued+completed recordSync bursts into one compacted wire call', async () => {
+    vi.useFakeTimers()
+    try {
+      const outbox = fakeStore<JsonValue>(null)
+      const mutation = vi.fn<ConvexPort['mutation']>(async () => ({}))
+      const so = makeSO({ outbox, connect: () => ({ mutation }) })
+      const q = queuedEvent(testMediaItem('req-1'), 'dev-1', NOW)
+      const c = outcomeEvent('req-1', 'completed', 'dev-1', NOW + 5)
+
+      so.recordSync(configured(), [q])
+      await vi.advanceTimersByTimeAsync(5)
+      so.recordSync(configured(), [c])
+
+      await vi.advanceTimersByTimeAsync(19)
+      expect(mutation).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(1)
+      await vi.waitFor(() => expect(mutation).toHaveBeenCalledTimes(1))
+
+      const [name, args] = mutation.mock.calls[0]!
+      expect(name).toBe('sync:recordEvents')
+      expect(args).toEqual({
+        deviceId: 'dev-1',
+        events: [
+          {
+            kind: 'completed',
+            requestId: 'req-1',
+            at: NOW + 5,
+            media: q.media,
+          },
+        ],
+        secret: 'sek',
+      })
+      expect(decodeOutbox(outbox.value).pending).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('explicit drainOutbox flushes pending coalesced events immediately without waiting', async () => {
+    vi.useFakeTimers()
+    try {
+      const outbox = fakeStore<JsonValue>(null)
+      const mutation = vi.fn<ConvexPort['mutation']>(async () => ({}))
+      const so = makeSO({ outbox, connect: () => ({ mutation }), coalesceMs: 50 })
+      const q = queuedEvent(testMediaItem('req-2'), 'dev-1', NOW)
+
+      so.recordSync(configured(), [q])
+      expect(mutation).not.toHaveBeenCalled()
+
+      await so.drainOutbox(configured())
+      expect(mutation).toHaveBeenCalledTimes(1)
+      expect(decodeOutbox(outbox.value).pending).toHaveLength(0)
+
+      await vi.advanceTimersByTimeAsync(100)
+      expect(mutation).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clearOutbox cancels pending coalesced events before they drain', async () => {
+    vi.useFakeTimers()
+    try {
+      const outbox = fakeStore<JsonValue>(null)
+      const mutation = vi.fn<ConvexPort['mutation']>(async () => ({}))
+      const so = makeSO({ outbox, connect: () => ({ mutation }) })
+
+      so.recordSync(configured(), [queuedEvent(testMediaItem('req-3'), 'dev-1', NOW)])
+      so.clearOutbox()
+      await vi.advanceTimersByTimeAsync(50)
+
+      expect(mutation).not.toHaveBeenCalled()
+      expect(outbox.value).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('falls back to full per-event wire payload when batch has mixed deviceIds or custom eventIds', async () => {
+    const custom: SyncEvent = {
+      eventId: 'legacy/custom-id',
+      kind: 'completed',
+      requestId: 'req-x',
+      deviceId: 'dev-1',
+      at: NOW,
+    }
+    const otherDevice = outcomeEvent('req-y', 'completed', 'dev-2', NOW)
+    const outbox = fakeStore<JsonValue>(append(emptyOutbox, [custom, otherDevice]))
+    const mutation = vi.fn<ConvexPort['mutation']>(async () => ({}))
+    const so = makeSO({ outbox, connect: () => ({ mutation }) })
+
+    await so.drainOutbox(configured())
+    expect(mutation).toHaveBeenCalledTimes(1)
+    const [, args] = mutation.mock.calls[0]!
+    expect(args.deviceId).toBeUndefined()
+    expect(args.events).toEqual([custom, otherDevice])
   })
 })

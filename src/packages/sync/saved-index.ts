@@ -15,6 +15,8 @@
  * @see ADR-0009
  */
 
+import { isJsonObject, type JsonValue } from '@/packages/schema'
+
 /** Returns the subset of `tweetIds` that the backend reports as already saved. */
 export type QueryConvex = (tweetIds: string[]) => Promise<string[]>
 
@@ -43,11 +45,23 @@ export interface SavedIndex {
    * Result preserves input order and is deduped.
    */
   readonly resolve: (tweetIds: string[], queryConvex: QueryConvex) => Promise<string[]>
+  readonly exportMisses?: () => { readonly [id: string]: number }
+  readonly importMisses?: (raw: JsonValue) => void
+}
+
+export interface PersistentSavedIndex extends SavedIndex {
+  readonly exportMisses: () => { readonly [id: string]: number }
+  readonly importMisses: (raw: JsonValue) => void
 }
 
 const DEFAULT_MISS_TTL_MS = 5 * 60_000
 
-export function makeSavedIndex(opts: { now?: () => number; missTtlMs?: number } = {}): SavedIndex {
+const isFiniteNumber = (value: JsonValue): value is number =>
+  typeof value === 'number' && Number.isFinite(value)
+
+export function makeSavedIndex(
+  opts: { now?: () => number; missTtlMs?: number } = {},
+): PersistentSavedIndex {
   const now = opts.now ?? (() => Date.now())
   const missTtlMs = opts.missTtlMs ?? DEFAULT_MISS_TTL_MS
 
@@ -151,5 +165,27 @@ export function makeSavedIndex(opts: { now?: () => number; missTtlMs?: number } 
     return known(tweetIds)
   }
 
-  return { seed, markSaved, known, refresh, resolve }
+  const exportMisses: PersistentSavedIndex['exportMisses'] = () => {
+    const at = now()
+    const out: Record<string, number> = {}
+    for (const [id, missedAt] of misses) {
+      if (at - missedAt < missTtlMs) out[id] = missedAt
+      else misses.delete(id)
+    }
+    return out
+  }
+
+  const importMisses: PersistentSavedIndex['importMisses'] = (raw) => {
+    if (!isJsonObject(raw)) return
+    const at = now()
+    for (const [id, value] of Object.entries(raw)) {
+      if (saved.has(id)) continue
+      if (!isFiniteNumber(value)) continue
+      if (value > at || at - value >= missTtlMs) continue
+      const existing = misses.get(id)
+      if (existing === undefined || value > existing) misses.set(id, value)
+    }
+  }
+
+  return { seed, markSaved, known, refresh, resolve, exportMisses, importMisses }
 }

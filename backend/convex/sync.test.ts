@@ -201,6 +201,94 @@ describe('sync:recordEvents', () => {
     })
     expect(res).toEqual({ received: 2, inserted: 1 })
   })
+
+  it('reconstructs omitted per-event deviceId and eventId from top-level deviceId and preserves idempotency', async () => {
+    const t = convexTest(schema, modules)
+    const res = await t.mutation(api.sync.recordEvents, {
+      deviceId: 'dev-compact',
+      events: [
+        {
+          kind: 'completed',
+          requestId: 'req-c1',
+          at: 3_000,
+          media: {
+            platform: 'x',
+            postId: 'P99',
+            author: 'carol',
+            type: 'photo',
+            url: 'https://pbs.twimg.com/media/C1',
+            ext: 'jpg',
+            index: 0,
+          },
+        },
+      ],
+      secret: SECRET,
+    })
+    expect(res).toEqual({ received: 1, inserted: 1 })
+
+    const dup = await t.mutation(api.sync.recordEvents, {
+      events: [
+        evt({
+          eventId: 'dev-compact/req-c1/completed',
+          deviceId: 'dev-compact',
+          kind: 'completed',
+          requestId: 'req-c1',
+          at: 3_000,
+          media: undefined,
+        }),
+      ],
+      secret: SECRET,
+    })
+    expect(dup).toEqual({ received: 1, inserted: 0 })
+
+    const stored = await t.run(async (ctx) => ({
+      events: await ctx.db.query('sync_events').collect(),
+      state: await ctx.db
+        .query('media_state')
+        .withIndex('by_device_request', (q) =>
+          q.eq('deviceId', 'dev-compact').eq('requestId', 'req-c1'),
+        )
+        .first(),
+    }))
+    expect(stored.events).toHaveLength(1)
+    expect(stored.events[0]).toMatchObject({
+      eventId: 'dev-compact/req-c1/completed',
+      deviceId: 'dev-compact',
+      kind: 'completed',
+      requestId: 'req-c1',
+      at: 3_000,
+    })
+    expect(stored.state).toMatchObject({
+      lastKind: 'completed',
+      postId: 'P99',
+      tweetId: 'P99',
+      platform: 'x',
+    })
+  })
+
+  it('allows per-event deviceId to override top-level deviceId and rejects events missing both', async () => {
+    const t = convexTest(schema, modules)
+    const res = await t.mutation(api.sync.recordEvents, {
+      deviceId: 'dev-top',
+      events: [{ kind: 'queued', requestId: 'req-o1', deviceId: 'dev-override', at: 1_000 }],
+      secret: SECRET,
+    })
+    expect(res).toEqual({ received: 1, inserted: 1 })
+    const row = await t.run((ctx) =>
+      ctx.db
+        .query('sync_events')
+        .withIndex('by_event_id', (q) => q.eq('eventId', 'dev-override/req-o1/queued'))
+        .first(),
+    )
+    expect(row).toMatchObject({ deviceId: 'dev-override', requestId: 'req-o1' })
+
+    await expect(
+      t.mutation(api.sync.recordEvents, {
+        events: [{ kind: 'queued', requestId: 'req-missing', at: 1_000 }],
+        secret: SECRET,
+      }),
+    ).rejects.toThrow(/missing deviceId/)
+  })
 })
 
 describe('sync:recordEvents fails closed', () => {

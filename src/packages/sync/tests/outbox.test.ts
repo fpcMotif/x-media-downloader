@@ -3,6 +3,7 @@ import {
   DEFAULT_BATCH,
   DEFAULT_CAP,
   append,
+  compactSyncBatch,
   decodeOutbox,
   emptyOutbox,
   isReady,
@@ -10,7 +11,7 @@ import {
   markFailed,
   takeBatch,
 } from '../outbox'
-import { outcomeEvent, type SyncEvent } from '../events'
+import { outcomeEvent, queuedEvent, type SyncEvent } from '../events'
 
 const ev = (n: number): SyncEvent => outcomeEvent(`r${n}`, 'completed', 'dev', n)
 
@@ -125,5 +126,87 @@ describe('decodeOutbox', () => {
     expect(Number.isFinite(s.consecutiveFailures)).toBe(true)
     // markFailed must compute a finite, capped backoff off the recovered state.
     expect(markFailed(s, 0).nextAttemptAt).toBeLessThanOrEqual(300_000)
+  })
+})
+
+const mediaItem = (id: string) => ({
+  id,
+  platform: 'x' as const,
+  postId: `post-${id}`,
+  author: 'alice',
+  type: 'photo' as const,
+  url: `https://pbs.twimg.com/media/${id}`,
+  ext: 'jpg',
+  index: 0,
+})
+
+describe('compactSyncBatch', () => {
+  it('folds queued media onto a terminal completed or failed event and drops queued', () => {
+    const q1 = queuedEvent(mediaItem('r1'), 'dev-1', 1_000)
+    const c1 = outcomeEvent('r1', 'completed', 'dev-1', 2_000)
+    const q2 = queuedEvent(mediaItem('r2'), 'dev-1', 1_500)
+    const f2 = outcomeEvent('r2', 'failed', 'dev-1', 2_500)
+
+    const compacted = compactSyncBatch([q1, c1, q2, f2])
+
+    expect(compacted.supersededIds).toEqual([q1.eventId, q2.eventId])
+    expect(compacted.events).toEqual([
+      { ...c1, media: q1.media },
+      { ...f2, media: q2.media },
+    ])
+  })
+
+  it('folds queued media even when the terminal event appears before queued in the batch', () => {
+    const q = queuedEvent(mediaItem('r1'), 'dev-1', 1_000)
+    const c = outcomeEvent('r1', 'completed', 'dev-1', 2_000)
+
+    const compacted = compactSyncBatch([c, q])
+
+    expect(compacted.supersededIds).toEqual([q.eventId])
+    expect(compacted.events).toEqual([{ ...c, media: q.media }])
+  })
+
+  it('drops queued without adding an undefined media key when neither carries media', () => {
+    const q: SyncEvent = {
+      eventId: 'dev-1/r1/queued',
+      kind: 'queued',
+      requestId: 'r1',
+      deviceId: 'dev-1',
+      at: 1_000,
+    }
+    const c = outcomeEvent('r1', 'completed', 'dev-1', 2_000)
+
+    const compacted = compactSyncBatch([q, c])
+
+    expect(compacted.supersededIds).toEqual([q.eventId])
+    expect(compacted.events).toEqual([c])
+    expect('media' in compacted.events[0]!).toBe(false)
+  })
+
+  it('keeps terminal media if the terminal event already carries media', () => {
+    const q = queuedEvent(mediaItem('r1'), 'dev-1', 1_000)
+    const altMedia = { ...q.media!, ext: 'png' }
+    const c: SyncEvent = {
+      ...outcomeEvent('r1', 'completed', 'dev-1', 2_000),
+      media: altMedia,
+    }
+
+    const compacted = compactSyncBatch([q, c])
+
+    expect(compacted.supersededIds).toEqual([q.eventId])
+    expect(compacted.events).toEqual([c])
+  })
+
+  it('leaves standalone queued, standalone terminal, and cross-device events unmerged', () => {
+    const standaloneQueued = queuedEvent(mediaItem('q-only'), 'dev-1', 1_000)
+    const standaloneDone = outcomeEvent('c-only', 'completed', 'dev-1', 2_000)
+    const qDev1 = queuedEvent(mediaItem('shared'), 'dev-1', 1_000)
+    const cDev2 = outcomeEvent('shared', 'completed', 'dev-2', 2_000)
+
+    const compacted = compactSyncBatch([standaloneQueued, standaloneDone, qDev1, cDev2])
+
+    expect(compacted.supersededIds).toEqual([])
+    expect(compacted.events).toEqual([standaloneQueued, standaloneDone, qDev1, cDev2])
+    expect(compactSyncBatch([])).toEqual({ events: [], supersededIds: [] })
   })
 })
