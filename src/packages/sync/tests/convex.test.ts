@@ -270,6 +270,29 @@ describe('queryDownloadedAmong', () => {
       format: 'json',
     })
   })
+
+  it('deduplicates tweetIds before sending and returns [] without HTTP when empty', async () => {
+    const { layer, calls } = recordingFetch(
+      () => new Response(JSON.stringify({ status: 'success', value: ['T1'] })),
+    )
+    const port = makeConvexHttpPort({ deploymentUrl: 'https://x.convex.cloud' })
+
+    expect(
+      await Effect.runPromise(queryDownloadedAmong(port, 'secret', []).pipe(Effect.provide(layer))),
+    ).toEqual([])
+    expect(calls).toHaveLength(0)
+
+    const downloaded = await Effect.runPromise(
+      queryDownloadedAmong(port, 'secret', ['T1', 'T2', 'T1', 'T2']).pipe(Effect.provide(layer)),
+    )
+    expect(downloaded).toEqual(['T1'])
+    expect(calls).toHaveLength(1)
+    expect(parsedRequestBody(calls[0]!.init)).toEqual({
+      path: 'sync:downloadedAmong',
+      args: { secret: 'secret', tweetIds: ['T1', 'T2'] },
+      format: 'json',
+    })
+  })
 })
 
 describe('queryDownloadedMediaIdsAmong', () => {
@@ -283,6 +306,31 @@ describe('queryDownloadedMediaIdsAmong', () => {
     )
     expect(downloaded).toEqual(['m1'])
     expect(calls[0]!.url).toBe('https://x.convex.cloud/api/query')
+    expect(parsedRequestBody(calls[0]!.init)).toEqual({
+      path: 'sync:downloadedMediaIdsAmong',
+      args: { secret: 'secret', mediaIds: ['m1', 'm2'] },
+      format: 'json',
+    })
+  })
+
+  it('deduplicates mediaIds before sending and returns [] without HTTP when empty', async () => {
+    const { layer, calls } = recordingFetch(
+      () => new Response(JSON.stringify({ status: 'success', value: ['m1'] })),
+    )
+    const port = makeConvexHttpPort({ deploymentUrl: 'https://x.convex.cloud' })
+
+    expect(
+      await Effect.runPromise(
+        queryDownloadedMediaIdsAmong(port, 'secret', []).pipe(Effect.provide(layer)),
+      ),
+    ).toEqual([])
+    expect(calls).toHaveLength(0)
+
+    const downloaded = await Effect.runPromise(
+      queryDownloadedMediaIdsAmong(port, 'secret', ['m1', 'm2', 'm1']).pipe(Effect.provide(layer)),
+    )
+    expect(downloaded).toEqual(['m1'])
+    expect(calls).toHaveLength(1)
     expect(parsedRequestBody(calls[0]!.init)).toEqual({
       path: 'sync:downloadedMediaIdsAmong',
       args: { secret: 'secret', mediaIds: ['m1', 'm2'] },

@@ -1,9 +1,10 @@
 import { Option } from 'effect'
 import { storage } from 'wxt/utils/storage'
-import type { Settings } from '@/packages/schema'
-import type { SyncEvent } from '@/packages/sync/events'
+import type { JsonObject, Settings } from '@/packages/schema'
+import { syncEventId, type SyncEvent } from '@/packages/sync/events'
 import {
   append,
+  compactSyncBatch,
   decodeOutbox,
   isReady,
   markDrained,
@@ -85,9 +86,23 @@ export interface SyncOutboxDeps {
   readonly alarms?: AlarmPort
   /** The clock (default: `Date.now`). Injected so backoff assertions are deterministic. */
   readonly now?: () => number
+  readonly coalesceMs?: number
 }
 
 const SYNC_ALARM = 'sync-outbox-drain'
+const DEFAULT_COALESCE_MS = 20
+const noop = (): void => {}
+
+const toCompactWireEvent = (e: SyncEvent): JsonObject =>
+  e.media === undefined
+    ? { kind: e.kind, requestId: e.requestId, at: e.at }
+    : { kind: e.kind, requestId: e.requestId, at: e.at, media: e.media }
+
+interface CoalesceWindow {
+  readonly promise: Promise<void>
+  readonly resolve: () => void
+  timer: ReturnType<typeof setTimeout>
+}
 
 /**
  * The live durable outbox store: the `local:syncOutbox` key.
@@ -135,6 +150,7 @@ export const makeSyncOutbox = (deps: SyncOutboxDeps): SyncOutbox => {
   const permissions = deps.permissions ?? defaultPermissions()
   const alarms = deps.alarms ?? defaultAlarmPort()
   const now = deps.now ?? (() => Date.now())
+  const coalesceMs = deps.coalesceMs ?? DEFAULT_COALESCE_MS
 
   // Outbox read-modify-writes are serialized through this chain: SW event
   // handlers interleave, and a lost update could drop a drained marker. Re-sent
@@ -144,6 +160,30 @@ export const makeSyncOutbox = (deps: SyncOutboxDeps): SyncOutbox => {
   // needs no wrapper here.
   const outboxQueue = makeSerialQueue(deps.queueError('outbox'))
   const storeQueue = makeSerialQueue(deps.queueError('outboxStore'))
+  const pendingEvents: SyncEvent[] = []
+  let pendingWindow = Option.none<CoalesceWindow>()
+  let pendingSettings = Option.none<Settings>()
+
+  const cancelPendingWindow = (): void => {
+    if (Option.isNone(pendingWindow)) return
+    const current = pendingWindow.value
+    clearTimeout(current.timer)
+    pendingWindow = Option.none()
+    pendingSettings = Option.none()
+    current.resolve()
+  }
+
+  const fireWindow = (targetWindow: CoalesceWindow): void => {
+    if (Option.isNone(pendingWindow) || pendingWindow.value !== targetWindow) return
+    pendingWindow = Option.none()
+    targetWindow.resolve()
+  }
+
+  const flushStagedEvents = async (): Promise<void> => {
+    if (pendingEvents.length === 0) return
+    const staged = pendingEvents.splice(0)
+    await runSerializedRmw(storeQueue, outbox, decodeOutbox, (state) => append(state, staged))
+  }
 
   const readOutbox = (): Promise<ReturnType<typeof decodeOutbox>> =>
     storeQueue.run(async () => decodeOutbox(await outbox.get()))
@@ -160,6 +200,8 @@ export const makeSyncOutbox = (deps: SyncOutboxDeps): SyncOutbox => {
    *  Each outcome is recorded to the status store so a stuck sync is visible in
    *  the popup rather than failing silently into the backoff. */
   const drainOutbox = async (settings: Settings): Promise<void> => {
+    cancelPendingWindow()
+    await flushStagedEvents()
     const port = connect(settings)
     // oxlint-disable no-await-in-loop -- FIFO: each batch depends on the previous outcome
     for (;;) {
@@ -173,12 +215,28 @@ export const makeSyncOutbox = (deps: SyncOutboxDeps): SyncOutbox => {
         await scheduleSyncWake(state)
         return
       }
+      const { events: compacted, supersededIds } = compactSyncBatch(batch)
+      const first = compacted[0]
+      const canHoistDeviceId =
+        first !== undefined &&
+        compacted.every(
+          (e) =>
+            e.deviceId === first.deviceId &&
+            e.eventId === syncEventId(first.deviceId, e.requestId, e.kind),
+        )
+      const payload: JsonObject = canHoistDeviceId
+        ? {
+            deviceId: first.deviceId,
+            events: compacted.map(toCompactWireEvent),
+            secret: settings.convexSyncSecret,
+          }
+        : {
+            events: compacted,
+            secret: settings.convexSyncSecret,
+          }
       try {
-        await port.mutation('sync:recordEvents', {
-          events: batch,
-          secret: settings.convexSyncSecret,
-        })
-        const sentIds = batch.map((e) => e.eventId)
+        await port.mutation('sync:recordEvents', payload)
+        const sentIds = [...compacted.map((e) => e.eventId), ...supersededIds]
         const next = await runSerializedRmw(storeQueue, outbox, decodeOutbox, (current) =>
           markDrained(current, sentIds),
         )
@@ -248,13 +306,35 @@ export const makeSyncOutbox = (deps: SyncOutboxDeps): SyncOutbox => {
    */
   const recordSync = (settings: Settings, events: ReadonlyArray<SyncEvent>): void => {
     if (!isSyncConfigured(settings) || events.length === 0) return
+    pendingEvents.push(...events)
+    pendingSettings = Option.some(settings)
+    if (Option.isSome(pendingWindow)) {
+      const current = pendingWindow.value
+      clearTimeout(current.timer)
+      current.timer = setTimeout(() => fireWindow(current), coalesceMs)
+      return
+    }
+    let resolve = noop
+    const promise = new Promise<void>((r) => {
+      resolve = r
+    })
+    const window: CoalesceWindow = {
+      promise,
+      resolve,
+      timer: setTimeout(() => fireWindow(window), coalesceMs),
+    }
+    pendingWindow = Option.some(window)
     outboxQueue.push(async () => {
-      await runSerializedRmw(storeQueue, outbox, decodeOutbox, (state) => append(state, events))
-      await drainOutbox(settings)
+      await promise
+      const target = pendingSettings
+      pendingSettings = Option.none()
+      if (Option.isSome(target)) await drainOutbox(target.value)
     })
   }
 
   const clearOutbox = (): void => {
+    pendingEvents.length = 0
+    cancelPendingWindow()
     outboxQueue.push(async () => {
       await runSerializedRmw(
         storeQueue,

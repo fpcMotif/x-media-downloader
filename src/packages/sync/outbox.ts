@@ -1,5 +1,5 @@
 import { Schema } from 'effect'
-import { SyncEvent } from './events'
+import { SyncEvent, type SyncMediaMeta } from './events'
 import { type BackoffPolicy, expBackoffMs } from '@/packages/kernel/backoff'
 import type { JsonValue } from '@/packages/schema'
 
@@ -60,6 +60,38 @@ export function takeBatch(
   max: number = DEFAULT_BATCH,
 ): ReadonlyArray<SyncEvent> {
   return state.pending.slice(0, max)
+}
+
+const batchKey = (event: SyncEvent): string => `${event.deviceId}\0${event.requestId}`
+
+export interface CompactedSyncBatch {
+  readonly events: ReadonlyArray<SyncEvent>
+  readonly supersededIds: ReadonlyArray<string>
+}
+
+export function compactSyncBatch(batch: ReadonlyArray<SyncEvent>): CompactedSyncBatch {
+  const queuedMedia = new Map<string, SyncMediaMeta>()
+  const terminalKeys = new Set<string>()
+  for (const event of batch) {
+    const key = batchKey(event)
+    if (event.kind === 'queued') {
+      if (event.media !== undefined) queuedMedia.set(key, event.media)
+    } else {
+      terminalKeys.add(key)
+    }
+  }
+  const events: SyncEvent[] = []
+  const supersededIds: string[] = []
+  for (const event of batch) {
+    const key = batchKey(event)
+    if (event.kind === 'queued' && terminalKeys.has(key)) {
+      supersededIds.push(event.eventId)
+      continue
+    }
+    const media = event.media ?? queuedMedia.get(key)
+    events.push(event.media === undefined && media !== undefined ? { ...event, media } : event)
+  }
+  return { events, supersededIds }
 }
 
 /** A batch was accepted by the server: drop it and reset the backoff. */

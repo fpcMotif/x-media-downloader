@@ -225,4 +225,54 @@ describe('makeSavedIndex', () => {
     expect(await idx.resolve(['T6'], qc)).toEqual(['T6'])
     expect(qc).toHaveBeenCalledTimes(2)
   })
+
+  it('exports fresh misses and prunes expired ones', async () => {
+    const clock = fakeClock(1_000)
+    const missTtlMs = 1_000
+    const idx = makeSavedIndex({ now: clock.now, missTtlMs })
+    const qc = vi.fn<QueryConvex>(async () => [])
+
+    await idx.refresh(['T1'], qc)
+    clock.advance(500)
+    await idx.refresh(['T2'], qc)
+    expect(idx.exportMisses()).toEqual({ T1: 1_000, T2: 1_500 })
+
+    clock.advance(500)
+    expect(idx.exportMisses()).toEqual({ T2: 1_500 })
+  })
+
+  it('imports valid misses across restarts and skips invalid, saved, future, or expired entries', async () => {
+    const clock = fakeClock(2_000)
+    const missTtlMs = 1_000
+    const idx = makeSavedIndex({ now: clock.now, missTtlMs })
+    idx.seed(['T-saved'])
+    const qc = vi.fn<QueryConvex>(async () => [])
+
+    await idx.refresh(['T-keep-newer'], qc)
+
+    idx.importMisses(null)
+    idx.importMisses(['bad'])
+    idx.importMisses({
+      'T-saved': 1_900,
+      'T-bad-type': '1900',
+      'T-nan': Number.NaN,
+      'T-future': 2_500,
+      'T-expired': 1_000,
+      'T-fresh': 1_500,
+      'T-keep-newer': 1_200,
+    })
+
+    clock.advance(200)
+    idx.importMisses({ 'T-keep-newer': 2_100 })
+
+    await idx.refresh(
+      ['T-saved', 'T-bad-type', 'T-nan', 'T-future', 'T-expired', 'T-fresh', 'T-keep-newer'],
+      qc,
+    )
+    expect(qc).toHaveBeenLastCalledWith(['T-bad-type', 'T-nan', 'T-future', 'T-expired'])
+
+    clock.advance(400)
+    await idx.refresh(['T-fresh', 'T-keep-newer'], qc)
+    expect(qc).toHaveBeenLastCalledWith(['T-fresh'])
+  })
 })
