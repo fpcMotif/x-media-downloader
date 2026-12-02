@@ -1,4 +1,4 @@
-import { Schema } from 'effect'
+import { Option, Schema } from 'effect'
 import { describe, expect, it } from 'vitest'
 import type { TweetRecord } from '@/packages/capture/record'
 import {
@@ -6,11 +6,17 @@ import {
   captureEventFromRecord,
   captureEventId,
   claim,
+  compactCaptureLinks,
   decodeLedger,
+  decodeMirroredRanks,
+  DEFAULT_MIRRORED_CAP,
+  deriveLinkDomain,
   enqueue,
+  mergeMirroredRanks,
   readyJobs,
   SyncCaptureEvent,
   type CaptureLedger,
+  type MirroredRanks,
 } from '../captures'
 
 const record = (overrides: Partial<TweetRecord> = {}): TweetRecord => ({
@@ -93,6 +99,23 @@ describe('enqueue', () => {
     expect(l2[0]!.at).toBe(2000)
   })
 
+  it('preserves higher sourceRank and newer at when deduping by tweetId', () => {
+    const rich = enqueue([], eventFor({ sourceRank: 2, text: 'rich' }, 1000))
+    const downgraded = enqueue(rich, eventFor({ sourceRank: 1, text: 'thin' }, 2000))
+    expect(downgraded).toBe(rich)
+
+    const staleSameRank = enqueue(rich, eventFor({ sourceRank: 2, text: 'stale' }, 500))
+    expect(staleSameRank).toBe(rich)
+
+    const upgraded = enqueue(
+      enqueue([], eventFor({ sourceRank: 1, text: 'thin' }, 3000)),
+      eventFor({ sourceRank: 2, text: 'rich' }, 1000),
+    )
+    expect(upgraded).toHaveLength(1)
+    expect(upgraded[0]!.sourceRank).toBe(2)
+    expect(upgraded[0]!.text).toBe('rich')
+  })
+
   it('caps the ledger, dropping the oldest on overflow', () => {
     let l: CaptureLedger = []
     for (let i = 0; i < 5; i += 1) l = enqueue(l, eventFor({ tweetId: `t${i}` }, i), 3)
@@ -150,5 +173,94 @@ describe('decodeLedger', () => {
     expect(decodeLedger('not a ledger')).toEqual([])
     expect(decodeLedger(null)).toEqual([])
     expect(decodeLedger([{ tweetId: 1 }])).toEqual([])
+  })
+})
+
+describe('decodeMirroredRanks', () => {
+  it('round-trips valid tuples and falls back to empty on absent or corrupt data', () => {
+    const entries: MirroredRanks = [
+      ['t1', 1],
+      ['t2', 2],
+    ]
+    expect(decodeMirroredRanks(JSON.parse(JSON.stringify(entries)))).toEqual(entries)
+    expect(decodeMirroredRanks(undefined)).toEqual([])
+    expect(decodeMirroredRanks(null)).toEqual([])
+    expect(decodeMirroredRanks('bad')).toEqual([])
+    expect(decodeMirroredRanks([['t1', 'not-a-number']])).toEqual([])
+  })
+})
+
+describe('mergeMirroredRanks', () => {
+  it('exposes the default 5000 watermark cap', () => {
+    expect(DEFAULT_MIRRORED_CAP).toBe(5000)
+  })
+
+  it('inserts new entries, upgrades higher ranks with LRU bump, and skips no-op updates', () => {
+    const initial: MirroredRanks = [
+      ['t1', 1],
+      ['t2', 1],
+    ]
+    expect(mergeMirroredRanks(initial, [['t1', 1]], 10)).toBe(initial)
+
+    const upgraded = mergeMirroredRanks(
+      initial,
+      [
+        ['t1', 2],
+        ['t1', 1],
+        ['t3', 1],
+      ],
+      10,
+    )
+    expect(upgraded).toEqual([
+      ['t2', 1],
+      ['t1', 2],
+      ['t3', 1],
+    ])
+  })
+
+  it('evicts the least-recently-updated entries past cap and handles non-positive cap', () => {
+    const merged = mergeMirroredRanks(
+      [
+        ['t1', 1],
+        ['t2', 1],
+      ],
+      [
+        ['t1', 2],
+        ['t3', 1],
+      ],
+      2,
+    )
+    expect(merged).toEqual([
+      ['t1', 2],
+      ['t3', 1],
+    ])
+
+    const empty: MirroredRanks = []
+    expect(mergeMirroredRanks(empty, [['t1', 1]], 0)).toBe(empty)
+    expect(mergeMirroredRanks([['t1', 1]], [['t2', 1]], 0)).toEqual([])
+  })
+})
+
+describe('deriveLinkDomain / compactCaptureLinks', () => {
+  it('derives normalized hostnames and returns none when absent or invalid', () => {
+    expect(deriveLinkDomain('https://www.example.com/post')).toEqual(Option.some('example.com'))
+    expect(deriveLinkDomain('https://arxiv.org/abs/1706.03762')).toEqual(Option.some('arxiv.org'))
+    expect(deriveLinkDomain('mailto:alice@example.com')).toEqual(Option.none())
+    expect(deriveLinkDomain('not a valid url')).toEqual(Option.none())
+  })
+
+  it('omits domain on links when redundant with expandedUrl host and preserves overrides', () => {
+    const compacted = compactCaptureLinks([
+      { expandedUrl: 'https://www.example.com/a', title: 'Ex', domain: 'example.com' },
+      { expandedUrl: 'https://bit.ly/xyz', title: 'NYT', domain: 'nytimes.com' },
+      { expandedUrl: 'https://plain.test/path', title: 'Plain' },
+      { expandedUrl: 'bad-url', domain: 'kept.test' },
+    ])
+    expect(compacted).toEqual([
+      { expandedUrl: 'https://www.example.com/a', title: 'Ex' },
+      { expandedUrl: 'https://bit.ly/xyz', title: 'NYT', domain: 'nytimes.com' },
+      { expandedUrl: 'https://plain.test/path', title: 'Plain' },
+      { expandedUrl: 'bad-url', domain: 'kept.test' },
+    ])
   })
 })

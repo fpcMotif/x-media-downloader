@@ -1,4 +1,4 @@
-import { Schema } from 'effect'
+import { Option, Schema } from 'effect'
 import type { TweetRecord } from '@/packages/capture/record'
 import type { JsonValue } from '@/packages/schema'
 
@@ -6,12 +6,14 @@ import type { JsonValue } from '@/packages/schema'
 export const DEFAULT_CAP = 2000
 /** Keep one capture mirror mutation small and bounded. */
 export const DEFAULT_BATCH = 64
+export const DEFAULT_MIRRORED_CAP = 5000
 
 const CaptureLinkSchema = Schema.Struct({
   expandedUrl: Schema.String,
   title: Schema.optionalKey(Schema.String),
   domain: Schema.optionalKey(Schema.String),
 })
+export type CaptureLink = typeof CaptureLinkSchema.Type
 
 /**
  * One tweet's mirror-eligible fields, the client-side control-plane payload for the
@@ -36,6 +38,10 @@ export type SyncCaptureEvent = typeof SyncCaptureEvent.Type
 
 const LedgerSchema = Schema.Array(SyncCaptureEvent)
 export type CaptureLedger = ReadonlyArray<SyncCaptureEvent>
+
+const MirroredRankEntry = Schema.Tuple([Schema.String, Schema.Number])
+const MirroredRanksSchema = Schema.Array(MirroredRankEntry)
+export type MirroredRanks = typeof MirroredRanksSchema.Type
 
 const optionalEntry = <K extends string, V>(key: K, v: V | undefined): Record<K, V> | object =>
   v !== undefined ? { [key]: v } : {}
@@ -80,6 +86,14 @@ export function enqueue(
   event: SyncCaptureEvent,
   cap: number = DEFAULT_CAP,
 ): CaptureLedger {
+  const existing = ledger.find((e) => e.tweetId === event.tweetId)
+  if (
+    existing !== undefined &&
+    (existing.sourceRank > event.sourceRank ||
+      (existing.sourceRank === event.sourceRank && existing.at > event.at))
+  ) {
+    return ledger
+  }
   const without = ledger.filter((e) => e.tweetId !== event.tweetId)
   return capLedger([...without, event], cap)
 }
@@ -116,4 +130,54 @@ export function decodeLedger(raw: JsonValue | undefined): CaptureLedger {
   } catch {
     return []
   }
+}
+
+export function decodeMirroredRanks(raw?: JsonValue): MirroredRanks {
+  try {
+    return Schema.decodeUnknownSync(MirroredRanksSchema)(raw ?? [])
+  } catch {
+    return []
+  }
+}
+
+export function mergeMirroredRanks(
+  entries: MirroredRanks,
+  updates: MirroredRanks,
+  cap: number = DEFAULT_MIRRORED_CAP,
+): MirroredRanks {
+  if (cap <= 0) return entries.length === 0 ? entries : []
+  const map = new Map<string, number>(entries)
+  let changed = false
+  for (const [tweetId, rank] of updates) {
+    const prev = map.get(tweetId)
+    if (prev === undefined || rank > prev) {
+      if (prev !== undefined) map.delete(tweetId)
+      map.set(tweetId, rank)
+      changed = true
+    }
+  }
+  if (!changed && map.size <= cap) return entries
+  const next = [...map.entries()]
+  return next.length > cap ? next.slice(next.length - cap) : next
+}
+
+export function deriveLinkDomain(expandedUrl: string): Option.Option<string> {
+  try {
+    const host = new URL(expandedUrl).hostname.replace(/^www\./, '')
+    return host === '' ? Option.none() : Option.some(host)
+  } catch {
+    return Option.none()
+  }
+}
+
+export function compactCaptureLinks(links: ReadonlyArray<CaptureLink>): ReadonlyArray<CaptureLink> {
+  return links.map((link) => {
+    if (link.domain === undefined) return link
+    const derived = deriveLinkDomain(link.expandedUrl)
+    if (Option.isSome(derived) && link.domain === derived.value) {
+      const { domain: _omitted, ...rest } = link
+      return rest
+    }
+    return link
+  })
 }

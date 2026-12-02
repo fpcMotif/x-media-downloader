@@ -7,12 +7,49 @@ import {
   type MutationBuilder,
   type QueryBuilder,
 } from 'convex/server'
-import { v } from 'convex/values'
+import { v, type Infer } from 'convex/values'
 import schema, { captureRow } from './schema'
 
 type DataModel = DataModelFromSchemaDefinition<typeof schema>
 const mutation = mutationGeneric as MutationBuilder<DataModel, 'public'>
 const query = queryGeneric as QueryBuilder<DataModel, 'public'>
+
+type CaptureRow = Infer<typeof captureRow>
+const captureInputRow = v.object({
+  ...captureRow.fields,
+  captureId: v.optional(v.string()),
+  deviceId: v.optional(v.string()),
+})
+type CaptureInputRow = Infer<typeof captureInputRow>
+
+function deriveDomain(expandedUrl: string): string | undefined {
+  try {
+    const host = new URL(expandedUrl).hostname.replace(/^www\./, '')
+    return host === '' ? undefined : host
+  } catch {
+    return undefined
+  }
+}
+
+function normalizeCapture(c: CaptureInputRow, topDeviceId: string | undefined): CaptureRow {
+  const deviceId = c.deviceId ?? topDeviceId
+  if (deviceId === undefined || deviceId === '') {
+    throw new Error('missing deviceId on capture item and top-level args')
+  }
+  const captureId = c.captureId ?? `${deviceId}/${c.tweetId}`
+  const { captureId: _itemCaptureId, deviceId: _itemDeviceId, links: rawLinks, ...rest } = c
+  const links = rawLinks?.map((link) => {
+    if (link.domain !== undefined) return link
+    const derived = deriveDomain(link.expandedUrl)
+    return derived !== undefined ? { ...link, domain: derived } : link
+  })
+  return {
+    ...rest,
+    captureId,
+    deviceId,
+    ...(links !== undefined ? { links } : {}),
+  }
+}
 
 /**
  * Fail-closed shared-secret authorization (ADR-0009 hardening), shared with the
@@ -36,16 +73,21 @@ function assertSecret(secret: string): void {
  * never overwrite a richer row. Control plane only; fails closed on the secret.
  */
 export const recordCaptures = mutation({
-  args: { captures: v.array(captureRow), secret: v.string() },
+  args: {
+    captures: v.array(captureInputRow),
+    secret: v.string(),
+    deviceId: v.optional(v.string()),
+  },
   returns: v.object({ received: v.number(), upserted: v.number() }),
-  handler: async (ctx, { captures, secret }) => {
+  handler: async (ctx, { captures, secret, deviceId: topDeviceId }) => {
     assertSecret(secret)
 
     // Deduplicate in-memory to avoid redundant reads and concurrent write
     // constraint violations on identical identifiers. Applies the §6.4 merge
     // rule during dedup so only the winning row for a captureId goes to the DB.
-    const deduped = new Map<string, (typeof captures)[0]>()
-    for (const c of captures) {
+    const deduped = new Map<string, CaptureRow>()
+    for (const raw of captures) {
+      const c = normalizeCapture(raw, topDeviceId)
       const prev = deduped.get(c.captureId)
       if (
         !prev ||
