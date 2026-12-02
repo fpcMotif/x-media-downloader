@@ -143,6 +143,138 @@ describe('captures:recordCaptures', () => {
       expect(rows[0]).toMatchObject({ sourceRank: 1, text: 'second' })
     })
   })
+
+  describe('compact wire payloads', () => {
+    it('derives deviceId and captureId from top-level deviceId when omitted on items', async () => {
+      const t = convexTest(schema, modules)
+      const res = await t.mutation(api.captures.recordCaptures, {
+        deviceId: 'dev-compact',
+        captures: [
+          {
+            tweetId: 't-10',
+            conversationId: 't-10',
+            handle: 'alice',
+            text: 'thin',
+            sourceRank: 1,
+            at: 1_000,
+          },
+          {
+            tweetId: 't-10',
+            conversationId: 't-10',
+            handle: 'alice',
+            text: 'rich',
+            sourceRank: 2,
+            at: 2_000,
+          },
+        ],
+        secret: SECRET,
+      })
+      expect(res).toEqual({ received: 2, upserted: 1 })
+
+      const rows = await t.run((ctx) => ctx.db.query('tweet_captures').collect())
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({
+        captureId: 'dev-compact/t-10',
+        deviceId: 'dev-compact',
+        tweetId: 't-10',
+        sourceRank: 2,
+        text: 'rich',
+      })
+    })
+
+    it('preserves per-item deviceId and captureId overrides when mixed with top-level deviceId', async () => {
+      const t = convexTest(schema, modules)
+      await t.mutation(api.captures.recordCaptures, {
+        deviceId: 'dev-default',
+        captures: [
+          {
+            tweetId: 't-1',
+            conversationId: 't-1',
+            handle: 'alice',
+            text: 'defaulted',
+            sourceRank: 1,
+            at: 1_000,
+          },
+          {
+            deviceId: 'dev-override',
+            tweetId: 't-2',
+            conversationId: 't-2',
+            handle: 'bob',
+            text: 'overridden-device',
+            sourceRank: 1,
+            at: 2_000,
+          },
+          {
+            captureId: 'custom/t-3',
+            tweetId: 't-3',
+            conversationId: 't-3',
+            handle: 'carol',
+            text: 'custom-capture-id',
+            sourceRank: 1,
+            at: 3_000,
+          },
+        ],
+        secret: SECRET,
+      })
+
+      const rows = await t.run((ctx) => ctx.db.query('tweet_captures').collect())
+      expect(rows.map((r) => [r.captureId, r.deviceId]).sort()).toEqual([
+        ['custom/t-3', 'dev-default'],
+        ['dev-default/t-1', 'dev-default'],
+        ['dev-override/t-2', 'dev-override'],
+      ])
+    })
+
+    it('throws when deviceId is missing on both item and top-level args', async () => {
+      const t = convexTest(schema, modules)
+      await expect(
+        t.mutation(api.captures.recordCaptures, {
+          captures: [
+            {
+              tweetId: 't-missing',
+              conversationId: 't-missing',
+              handle: 'alice',
+              text: 'orphan',
+              sourceRank: 1,
+              at: 1_000,
+            },
+          ],
+          secret: SECRET,
+        }),
+      ).rejects.toThrow(/missing deviceId/)
+    })
+
+    it('derives link.domain server-side when omitted while preserving explicit domain and tolerating invalid URLs', async () => {
+      const t = convexTest(schema, modules)
+      await t.mutation(api.captures.recordCaptures, {
+        deviceId: 'dev-1',
+        captures: [
+          {
+            tweetId: 't-links',
+            conversationId: 't-links',
+            handle: 'alice',
+            text: 'links',
+            links: [
+              { expandedUrl: 'https://www.example.com/post', title: 'Example' },
+              { expandedUrl: 'https://bit.ly/x', title: 'NYT', domain: 'nytimes.com' },
+              { expandedUrl: 'not-a-valid-url', title: 'Raw' },
+            ],
+            sourceRank: 1,
+            at: 1_000,
+          },
+        ],
+        secret: SECRET,
+      })
+
+      const rows = await t.run((ctx) => ctx.db.query('tweet_captures').collect())
+      expect(rows).toHaveLength(1)
+      expect(rows[0]!.links).toEqual([
+        { expandedUrl: 'https://www.example.com/post', title: 'Example', domain: 'example.com' },
+        { expandedUrl: 'https://bit.ly/x', title: 'NYT', domain: 'nytimes.com' },
+        { expandedUrl: 'not-a-valid-url', title: 'Raw' },
+      ])
+    })
+  })
 })
 
 describe('captures:list', () => {
