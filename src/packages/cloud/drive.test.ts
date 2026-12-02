@@ -3,7 +3,9 @@ import { Effect, Layer, ManagedRuntime } from 'effect'
 import { DriveUploader, DriveUploaderLive, type DriveArgs } from './drive'
 import { FetchService } from '@/packages/kernel/fetch-service'
 import { SourceFetch } from './lib/source-fetch'
-import { FolderCacheLive } from './lib/folder-cache'
+import { FolderCacheLive, makeFolderCacheLive } from './lib/folder-cache'
+import type { DurableStore } from '@/packages/kernel/durable-store'
+import type { JsonValue } from '@/packages/schema'
 import type { UploadInput } from './types'
 import { fetchStub } from './fetch-stub'
 
@@ -42,6 +44,7 @@ const sourceStub = (make: () => Response): Layer.Layer<SourceFetch> =>
 type Route = (url: string, init?: RequestInit) => Response
 
 const isGet = (init?: RequestInit): boolean => (init?.method ?? 'GET') === 'GET'
+const isStringBody = (body: BodyInit | null | undefined): body is string => typeof body === 'string'
 const filesFound = (id: string): Response =>
   new Response(JSON.stringify({ files: [{ id }] }), { status: 200 })
 const folderResolved: Route = (url, init) =>
@@ -128,7 +131,7 @@ interface Call {
   readonly method: string
 }
 
-const harness = (route: Route, src: Layer.Layer<SourceFetch>) => {
+const harness = (route: Route, src: Layer.Layer<SourceFetch>, cacheLayer = FolderCacheLive) => {
   const calls: Call[] = []
   const record = (url: string, init?: RequestInit): Response => {
     calls.push({ url, method: init?.method ?? 'GET' })
@@ -138,9 +141,7 @@ const harness = (route: Route, src: Layer.Layer<SourceFetch>) => {
     fetch: (url, init) => Effect.sync(() => record(url, init)),
     fetchPromise: fetchStub((url, init) => Promise.resolve(record(url, init))),
   })
-  const app = DriveUploaderLive.pipe(
-    Layer.provide(Layer.mergeAll(fetchLayer, src, FolderCacheLive)),
-  )
+  const app = DriveUploaderLive.pipe(Layer.provide(Layer.mergeAll(fetchLayer, src, cacheLayer)))
   const rt = ManagedRuntime.make(app)
   const DEFAULT_ARGS: DriveArgs = { accessToken: 'AT', rootFolderId: 'root-1' }
   return {
@@ -467,5 +468,117 @@ describe('DriveUploader — folder + transport edge branches', () => {
       sourceStub(() => sourceResponse(new Uint8Array(300).fill(9), { contentLength: null })),
     )
     expect((await h.upload(input())).kind).toBe('failure')
+  })
+
+  it('persists folder cache across runtime rebuilds and isolates by rootFolderId', async () => {
+    let persisted: JsonValue = null
+    const store: DurableStore = {
+      get: async () => persisted,
+      set: async (value) => {
+        persisted = value
+      },
+    }
+    const h1 = harness(
+      driveRoute,
+      sourceStub(() => sourceResponse(new Uint8Array(16))),
+      makeFolderCacheLive(store),
+    )
+    await h1.upload(input(), { accessToken: 'AT', rootFolderId: 'root-1' })
+    expect(folderCreates(h1.calls)).toHaveLength(1)
+
+    const h2 = harness(
+      driveRoute,
+      sourceStub(() => sourceResponse(new Uint8Array(16))),
+      makeFolderCacheLive(store),
+    )
+    await h2.upload(input('alice/t2_0.jpg'), { accessToken: 'AT', rootFolderId: 'root-1' })
+    expect(
+      h2.calls.some((c) => c.url.includes('/drive/v3/files?') && !c.url.includes('/upload/')),
+    ).toBe(false)
+
+    await h2.upload(input('alice/t3_0.jpg'), { accessToken: 'AT', rootFolderId: 'root-2' })
+    expect(folderCreates(h2.calls)).toHaveLength(1)
+  })
+
+  it('invalidates cached folder on 404 from multipart so retry recreates and succeeds', async () => {
+    let folderSeq = 0
+    let deletedFolderId = ''
+    const route: Route = (url, init) => {
+      if (url.includes('uploadType=multipart')) {
+        const rawBody = init?.body
+        const body = isStringBody(rawBody)
+          ? rawBody
+          : rawBody instanceof Uint8Array
+            ? new TextDecoder().decode(rawBody)
+            : ''
+        if (deletedFolderId !== '' && body.includes(deletedFolderId)) {
+          return new Response('missing parent', { status: 404 })
+        }
+        return new Response(JSON.stringify({ id: 'file-mp' }), { status: 200 })
+      }
+      if (url.includes('/drive/v3/files?') && isGet(init))
+        return new Response(JSON.stringify({ files: [] }), { status: 200 })
+      if (url.includes('/drive/v3/files?')) {
+        folderSeq += 1
+        return new Response(JSON.stringify({ id: `folder-${folderSeq}` }), { status: 200 })
+      }
+      return new Response('unexpected', { status: 500 })
+    }
+    const h = harness(
+      route,
+      sourceStub(() => sourceResponse(new Uint8Array(16))),
+    )
+    expect((await h.upload(input())).kind).toBe('success')
+    deletedFolderId = 'folder-1'
+    expect((await h.upload(input())).kind).toBe('failure')
+    expect((await h.upload(input())).kind).toBe('success')
+    expect(folderCreates(h.calls)).toHaveLength(2)
+  })
+
+  it('invalidates cached folder on 404 from resumable so retry recreates and succeeds', async () => {
+    let folderSeq = 0
+    let deletedFolderId = ''
+    const route: Route = (url, init) => {
+      if (url.includes('uploadType=resumable')) {
+        const body = isStringBody(init?.body) ? init.body : ''
+        if (deletedFolderId !== '' && body.includes(deletedFolderId)) {
+          return new Response('missing parent', { status: 404 })
+        }
+        return new Response(null, {
+          status: 200,
+          headers: { location: 'https://session.example/put' },
+        })
+      }
+      if (url === 'https://session.example/put')
+        return new Response(JSON.stringify({ id: 'file-rs' }), { status: 200 })
+      if (url.includes('/drive/v3/files?') && isGet(init))
+        return new Response(JSON.stringify({ files: [] }), { status: 200 })
+      if (url.includes('/drive/v3/files?')) {
+        folderSeq += 1
+        return new Response(JSON.stringify({ id: `folder-${folderSeq}` }), { status: 200 })
+      }
+      return new Response('unexpected', { status: 500 })
+    }
+    const h = harness(
+      route,
+      sourceStub(() => sourceResponse(new Uint8Array(64), { contentLength: null })),
+    )
+    expect((await h.upload(input())).kind).toBe('success')
+    deletedFolderId = 'folder-1'
+    expect((await h.upload(input())).kind).toBe('failure')
+    expect((await h.upload(input())).kind).toBe('success')
+    expect(folderCreates(h.calls)).toHaveLength(2)
+  })
+
+  it('does not touch folder cache on 404 when uploading to root folder', async () => {
+    const route: Route = (url) =>
+      url.includes('uploadType=multipart')
+        ? new Response('missing root', { status: 404 })
+        : new Response('unexpected', { status: 500 })
+    const h = harness(
+      route,
+      sourceStub(() => sourceResponse(new Uint8Array(16))),
+    )
+    expect((await h.upload(input('pic.jpg', ''))).kind).toBe('failure')
   })
 })

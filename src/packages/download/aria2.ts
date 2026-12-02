@@ -3,7 +3,7 @@ import { FetchService } from '@/packages/kernel/fetch-service'
 import { DownloadError, Aria2RpcError } from './lib/errors'
 import { errorReason } from '@/packages/kernel/error'
 import type { DownloadStrategy, SaveRequest } from './strategy'
-import { type JsonValue, isJsonObject } from '@/packages/schema'
+import { type JsonObject, type JsonValue, isJsonObject } from '@/packages/schema'
 
 /** Narrow one field of a parsed JSON-RPC response to a string/number.
  *  `| undefined` because every property read off a `JsonObject` index
@@ -11,6 +11,11 @@ import { type JsonValue, isJsonObject } from '@/packages/schema'
  *  exactly as untrustworthy as a present-but-wrong-shaped one. */
 const isJsonString = (value: JsonValue | undefined): value is string => typeof value === 'string'
 const isJsonNumber = (value: JsonValue | undefined): value is number => typeof value === 'number'
+
+export interface Aria2BatchItem {
+  readonly urls: ReadonlyArray<string>
+  readonly options: Record<string, string>
+}
 
 /** Minimal port over aria2's JSON-RPC `aria2.addUri`; resolves to the new gid.
  *  Reads the shared `FetchService` from `R` — no `fetchImpl` thread.
@@ -22,6 +27,9 @@ export interface Aria2RpcPort {
     urls: ReadonlyArray<string>,
     options: Record<string, string>,
   ) => Effect.Effect<string, Aria2RpcError, FetchService>
+  readonly addUris?: (
+    items: ReadonlyArray<Aria2BatchItem>,
+  ) => Effect.Effect<ReadonlyArray<string>, Aria2RpcError, FetchService>
 }
 
 /** Tunables for the aria2 backend. `split` drives parallel connections per file. */
@@ -85,10 +93,11 @@ export function buildJsonRpcBody(
   method: string,
   params: ReadonlyArray<unknown>,
   secret: string,
+  id = 'xmd',
 ): Aria2JsonRpcBody {
   return {
     jsonrpc: '2.0',
-    id: 'xmd',
+    id,
     method,
     params: secret ? ['token:' + secret, ...params] : [...params],
   }
@@ -119,40 +128,90 @@ export function makeAria2Strategy(
   }
 }
 
+const MALFORMED_JSON_RPC = 'aria2: malformed JSON-RPC response'
+
+const rpcErrorFrom = (error: JsonObject): Aria2RpcError => {
+  const { message, code } = error
+  return new Aria2RpcError({
+    message: isJsonString(message) ? message : `aria2 error ${isJsonNumber(code) ? code : '?'}`,
+    ...(isJsonNumber(code) && { code }),
+  })
+}
+
+const readRpcResult = (body: JsonObject): Effect.Effect<string, Aria2RpcError> => {
+  if (body.error !== undefined && isJsonObject(body.error)) {
+    return Effect.fail(rpcErrorFrom(body.error))
+  }
+  if (!isJsonString(body.result)) {
+    return Effect.fail(new Aria2RpcError({ message: MALFORMED_JSON_RPC }))
+  }
+  return Effect.succeed(body.result)
+}
+
 /** Build an Aria2RpcPort backed by HTTP JSON-RPC against a running aria2c. */
 export function makeAria2RpcPort(cfg: {
   readonly rpcUrl: string
   readonly secret: string
-}): Aria2RpcPort {
-  return {
-    addUri: (urls, options) =>
-      Effect.gen(function* () {
-        const http = yield* FetchService
-        const res = yield* http
-          .fetch(cfg.rpcUrl, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(buildJsonRpcBody('aria2.addUri', [urls, options], cfg.secret)),
-          })
-          .pipe(Effect.catchTag('FetchError', (e) => new Aria2RpcError({ message: e.message })))
-        const body = yield* Effect.tryPromise({
-          try: (): Promise<JsonValue> => res.json(),
-          catch: () => new Aria2RpcError({ message: 'aria2: malformed JSON-RPC response' }),
+}): Required<Aria2RpcPort> {
+  const postRpc = (payload: string): Effect.Effect<JsonValue, Aria2RpcError, FetchService> =>
+    Effect.gen(function* () {
+      const http = yield* FetchService
+      const res = yield* http
+        .fetch(cfg.rpcUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: payload,
         })
-        if (!isJsonObject(body))
-          return yield* new Aria2RpcError({ message: 'aria2: malformed JSON-RPC response' })
-        if (body.error !== undefined && isJsonObject(body.error)) {
-          const { message, code } = body.error
-          return yield* new Aria2RpcError({
-            message: isJsonString(message)
-              ? message
-              : `aria2 error ${isJsonNumber(code) ? code : '?'}`,
-            ...(isJsonNumber(code) && { code }),
-          })
+        .pipe(Effect.catchTag('FetchError', (e) => new Aria2RpcError({ message: e.message })))
+      return yield* Effect.tryPromise({
+        try: (): Promise<JsonValue> => res.json(),
+        catch: () => new Aria2RpcError({ message: MALFORMED_JSON_RPC }),
+      })
+    })
+
+  const addUri: Aria2RpcPort['addUri'] = (urls, options) =>
+    Effect.gen(function* () {
+      const body = yield* postRpc(
+        JSON.stringify(buildJsonRpcBody('aria2.addUri', [urls, options], cfg.secret)),
+      )
+      if (!isJsonObject(body)) return yield* new Aria2RpcError({ message: MALFORMED_JSON_RPC })
+      return yield* readRpcResult(body)
+    })
+
+  const addUris: NonNullable<Aria2RpcPort['addUris']> = (items) =>
+    Effect.gen(function* () {
+      if (items.length === 0) return []
+      if (items.length === 1) {
+        const only = items[0]!
+        const gid = yield* addUri(only.urls, only.options)
+        return [gid]
+      }
+      const requests = items.map((item, idx) =>
+        buildJsonRpcBody('aria2.addUri', [item.urls, item.options], cfg.secret, `xmd-${idx}`),
+      )
+      const body = yield* postRpc(JSON.stringify(requests))
+      if (!Array.isArray(body)) {
+        if (isJsonObject(body) && body.error !== undefined && isJsonObject(body.error)) {
+          return yield* rpcErrorFrom(body.error)
         }
-        if (!isJsonString(body.result))
-          return yield* new Aria2RpcError({ message: 'aria2: malformed JSON-RPC response' })
-        return body.result
-      }),
-  }
+        return yield* new Aria2RpcError({ message: MALFORMED_JSON_RPC })
+      }
+      const byId = new Map<string, string>()
+      for (const entry of body) {
+        if (!isJsonObject(entry)) return yield* new Aria2RpcError({ message: MALFORMED_JSON_RPC })
+        const gid = yield* readRpcResult(entry)
+        if (!isJsonString(entry.id))
+          return yield* new Aria2RpcError({ message: MALFORMED_JSON_RPC })
+        byId.set(entry.id, gid)
+      }
+      const gids: string[] = []
+      for (let i = 0; i < items.length; i += 1) {
+        const gid = byId.get(`xmd-${i}`)
+        if (gid === undefined) return yield* new Aria2RpcError({ message: MALFORMED_JSON_RPC })
+        gids.push(gid)
+      }
+      return gids
+    })
+
+  return { addUri, addUris }
 }

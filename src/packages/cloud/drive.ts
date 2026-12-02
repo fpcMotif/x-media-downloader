@@ -39,6 +39,7 @@ const UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3/files'
 const FILES_BASE = 'https://www.googleapis.com/drive/v3/files'
 /** A valid Drive resumable chunk is a 256 KiB multiple; 32 × 256 KiB = 8 MiB. */
 const RESUMABLE_CHUNK = 32 * 256 * 1024
+const cacheKey = (rootFolderId: string, folder: string): string => `${rootFolderId}/${folder}`
 
 export interface DriveArgs {
   readonly accessToken: string
@@ -110,12 +111,32 @@ export const DriveUploaderLive = Layer.effect(
       folder: string,
     ): Effect.Effect<string, CloudHttpError | FetchError> =>
       Effect.gen(function* () {
-        const cached = yield* cache.get(folder)
+        const key = cacheKey(args.rootFolderId, folder)
+        const cached = yield* cache.get(key)
         if (Option.isSome(cached)) return cached.value
         const id = yield* ensureFolder(args.accessToken, folder, args.rootFolderId)
-        yield* cache.set(folder, id)
+        yield* cache.set(key, id)
         return id
       })
+
+    const resolveParent = (
+      args: DriveArgs,
+      folder: string,
+    ): Effect.Effect<string, CloudHttpError | FetchError> =>
+      folder === '' ? Effect.succeed(args.rootFolderId) : resolveFolder(args, folder)
+
+    const withFolder404Invalidation = <A>(
+      args: DriveArgs,
+      folder: string,
+      effect: Effect.Effect<A, CloudHttpError | FetchError>,
+    ): Effect.Effect<A, CloudHttpError | FetchError> =>
+      folder === ''
+        ? effect
+        : effect.pipe(
+            Effect.tapErrorTag('CloudHttpError', (err) =>
+              err.status === 404 ? cache.del(cacheKey(args.rootFolderId, folder)) : Effect.void,
+            ),
+          )
 
     /** One multipart request (media + metadata): sets name + parent in one call. */
     const multipart = (
@@ -211,15 +232,16 @@ export const DriveUploaderLive = Layer.effect(
       runUpload(parseSource(input).pipe(Effect.provideService(SourceFetch, source)), {
         simple: (bytes, contentType) =>
           Effect.gen(function* () {
-            const parentId =
-              input.target.folder === ''
-                ? args.rootFolderId
-                : yield* resolveFolder(args, input.target.folder)
-            const { id } = yield* multipart(args.accessToken, bytes, {
-              name: input.target.filename,
-              parentId,
-              contentType,
-            })
+            const parentId = yield* resolveParent(args, input.target.folder)
+            const { id } = yield* withFolder404Invalidation(
+              args,
+              input.target.folder,
+              multipart(args.accessToken, bytes, {
+                name: input.target.filename,
+                parentId,
+                contentType,
+              }),
+            )
             return {
               kind: 'success',
               bytes: bytes.length,
@@ -229,16 +251,17 @@ export const DriveUploaderLive = Layer.effect(
           }),
         streamed: (body, size, contentType) =>
           Effect.gen(function* () {
-            const parentId =
-              input.target.folder === ''
-                ? args.rootFolderId
-                : yield* resolveFolder(args, input.target.folder)
-            const { id, bytes } = yield* resumable(args.accessToken, body, {
-              name: input.target.filename,
-              parentId,
-              contentType,
-              totalBytes: size,
-            })
+            const parentId = yield* resolveParent(args, input.target.folder)
+            const { id, bytes } = yield* withFolder404Invalidation(
+              args,
+              input.target.folder,
+              resumable(args.accessToken, body, {
+                name: input.target.filename,
+                parentId,
+                contentType,
+                totalBytes: size,
+              }),
+            )
             return {
               outcome: { kind: 'success', bytes, remotePath: input.target.path, remoteId: id },
               bytes,
