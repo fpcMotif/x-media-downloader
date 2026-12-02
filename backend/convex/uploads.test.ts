@@ -151,6 +151,86 @@ describe('uploads:recordUploadJobs', () => {
     expect(rows).toHaveLength(2)
   })
 
+  it('reconstructs deviceId and jobId from top-level deviceId when omitted on jobs', async () => {
+    const t = convexTest(schema, modules)
+    const res = await t.mutation(api.uploads.recordUploadJobs, {
+      deviceId: 'dev-top',
+      jobs: [
+        {
+          requestId: 'req-1',
+          provider: 'gdrive',
+          status: 'uploading',
+          attempts: 0,
+          at: 1_000,
+        },
+        {
+          requestId: 'req-1',
+          provider: 'gdrive',
+          status: 'succeeded',
+          attempts: 1,
+          at: 2_000,
+          bytes: 512,
+          remotePath: 'twitter/1.jpg',
+        },
+        {
+          requestId: 'req-2',
+          provider: 'dropbox',
+          status: 'pending',
+          attempts: 0,
+          at: 1_500,
+        },
+      ],
+      secret: SECRET,
+    })
+    expect(res).toEqual({ received: 3, upserted: 2 })
+
+    const rows = await t.run((ctx) => ctx.db.query('upload_jobs').collect())
+    expect(rows).toHaveLength(2)
+    expect(rows.find((r) => r.jobId === 'dev-top/req-1/gdrive')).toMatchObject({
+      deviceId: 'dev-top',
+      status: 'succeeded',
+      bytes: 512,
+    })
+    expect(rows.find((r) => r.jobId === 'dev-top/req-2/dropbox')).toMatchObject({
+      deviceId: 'dev-top',
+      status: 'pending',
+    })
+  })
+
+  it('throws when deviceId is omitted on both job and top-level args', async () => {
+    const t = convexTest(schema, modules)
+    await expect(
+      t.mutation(api.uploads.recordUploadJobs, {
+        jobs: [
+          {
+            requestId: 'req-1',
+            provider: 'gdrive',
+            status: 'pending',
+            attempts: 0,
+            at: 1_000,
+          },
+        ],
+        secret: SECRET,
+      }),
+    ).rejects.toThrow(/missing deviceId/)
+
+    await expect(
+      t.mutation(api.uploads.recordUploadJobs, {
+        deviceId: '',
+        jobs: [
+          {
+            requestId: 'req-1',
+            provider: 'gdrive',
+            status: 'pending',
+            attempts: 0,
+            at: 1_000,
+          },
+        ],
+        secret: SECRET,
+      }),
+    ).rejects.toThrow(/missing deviceId/)
+  })
+
   it('fails closed without a configured secret, and rejects a bad caller secret', async () => {
     const t = convexTest(schema, modules)
     await expect(

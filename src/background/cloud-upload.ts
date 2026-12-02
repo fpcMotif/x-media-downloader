@@ -1,10 +1,10 @@
-import { CLOUD_PROVIDERS, type Settings } from '@/packages/schema'
+import { CLOUD_PROVIDERS, type JsonObject, type JsonValue, type Settings } from '@/packages/schema'
 import { setSettings } from '@/packages/settings'
 import { hasLiveConvexDrive } from '@/packages/settings/coupling'
 import { jsonStorageStore } from './json-store'
-import { Effect, Layer, ManagedRuntime, Result } from 'effect'
+import { Effect, Layer, ManagedRuntime, Option, Result } from 'effect'
 import { makeConvexHttpPort } from '@/packages/sync/convex'
-import { makeCloudServicesLive } from '@/packages/cloud/cloud-services'
+import { clearFolderCache, makeCloudServicesLive } from '@/packages/cloud/cloud-services'
 import {
   cloudHttpErrorToOutcome,
   DriveUploader,
@@ -105,6 +105,7 @@ export interface CloudRuntimePort {
     readonly refreshToken: string
     readonly now: number
   }) => Promise<{ readonly accessToken: string; readonly expiresAt: number }>
+  readonly clearDriveFolderCache?: () => Promise<void>
   /** Run the control-plane mirror mutation. The gate + the best-effort swallow stay
    *  on the SHELL side (mirrorUploadJob), so a test injects a throwing mirror to
    *  prove the drain survives. The resolved value is never read — only whether
@@ -197,6 +198,7 @@ export interface CloudUploadDeps {
   /** The durable UploadJob ledger (default: the `local:cloudUploadJobs` wxt item). */
   readonly ledger?: LedgerStore
   readonly uploaded?: LedgerStore
+  readonly folderCache?: LedgerStore
   /** The per-SW-life cloud runtime operations (default: a real ManagedRuntime). */
   readonly runtime?: CloudRuntimePort
   /** The backoff wake-up alarm (default: `browser.alarms`). */
@@ -230,6 +232,8 @@ const UPLOAD_ALARM = 'cloud-upload-drain'
 // large ledger can't monopolize the SW.
 const MAX_DRAIN_JOBS_PER_PASS = 1000
 const CONTROL_FETCH_TIMEOUT_MS = 60_000
+const MIRROR_BATCH_LIMIT = 64
+const MIRROR_COALESCE_MS = 20
 const AUTH_REVOKED = /invalid_grant/i
 
 // Single source of truth for the provider enumeration (schema/index.ts).
@@ -256,10 +260,13 @@ interface ProviderTokens {
  *
  * @see ADR-0017
  */
-const defaultRuntimePort = (fetchImpl: typeof fetch): CloudRuntimePort => {
+const defaultRuntimePort = (
+  fetchImpl: typeof fetch,
+  folderCacheStore: DurableStore,
+): CloudRuntimePort => {
   const runtime = ManagedRuntime.make(
     Layer.mergeAll(DriveUploaderLive, DropboxUploaderLive).pipe(
-      Layer.provideMerge(makeCloudServicesLive(fetchImpl)),
+      Layer.provideMerge(makeCloudServicesLive(fetchImpl, { folderCacheStore })),
     ),
   )
   return {
@@ -276,10 +283,37 @@ const defaultRuntimePort = (fetchImpl: typeof fetch): CloudRuntimePort => {
     },
     exchangeCode: (input) => runtime.runPromise(exchangeCode(input)),
     refreshAccessToken: (input) => runtime.runPromise(refreshAccessToken(input)),
+    clearDriveFolderCache: () => runtime.runPromise(clearFolderCache),
     mirror: ({ deploymentUrl, jobs, secret }) => {
+      if (jobs.length === 0) return Promise.resolve()
+      const firstDeviceId = jobs[0]?.deviceId
+      const sharedDeviceId =
+        firstDeviceId !== undefined && jobs.every((j) => j.deviceId === firstDeviceId)
+          ? firstDeviceId
+          : undefined
+      const compactJobs: JsonValue[] = jobs.map((j) => {
+        const derivableJobId = j.jobId === `${j.deviceId}/${j.requestId}/${j.provider}`
+        return {
+          ...(!derivableJobId && { jobId: j.jobId }),
+          ...(sharedDeviceId === undefined && { deviceId: j.deviceId }),
+          requestId: j.requestId,
+          provider: j.provider,
+          status: j.status,
+          attempts: j.attempts,
+          at: j.at,
+          remotePath: j.remotePath,
+          ...(j.bytes !== undefined && { bytes: j.bytes }),
+          ...(j.error !== undefined && { error: j.error }),
+        }
+      })
+      const args: JsonObject = {
+        jobs: compactJobs,
+        secret,
+        ...(sharedDeviceId !== undefined && { deviceId: sharedDeviceId }),
+      }
       const port = makeConvexHttpPort({ deploymentUrl })
       return runtime
-        .runPromise(port.mutation('uploads:recordUploadJobs', { jobs, secret }))
+        .runPromise(port.mutation('uploads:recordUploadJobs', args))
         .then(() => undefined)
     },
   }
@@ -389,7 +423,8 @@ export const makeCloudUpload = (deps: CloudUploadDeps): CloudUpload => {
   const authPaused = new Set<CloudProviderId>()
   const writeSettingsImpl = deps.setSettings ?? setSettings
   const store = deps.ledger ?? jsonStorageStore('local:cloudUploadJobs')
-  const rt = deps.runtime ?? defaultRuntimePort(fetchImpl)
+  const folderCacheStore = deps.folderCache ?? jsonStorageStore('local:gdriveFolderCache')
+  const rt = deps.runtime ?? defaultRuntimePort(fetchImpl, folderCacheStore)
   const alarms = deps.alarms ?? defaultAlarmPort()
   const badge = deps.badge ?? defaultBadgePort()
   const authFlow = deps.authFlow ?? defaultAuthFlowPort()
@@ -567,6 +602,53 @@ export const makeCloudUpload = (deps: CloudUploadDeps): CloudUpload => {
     return rt.uploadDropbox(accessToken, input)
   }
 
+  type WireJob = ReturnType<typeof toWireUploadJob>
+  interface MirrorBucket {
+    readonly deploymentUrl: string
+    readonly secret: string
+    readonly jobs: Map<string, WireJob>
+  }
+  const mirrorQueue = makeSerialQueue(deps.queueError('uploadMirror'))
+  const pendingMirrors = new Map<string, MirrorBucket>()
+  let mirrorTimer: Option.Option<ReturnType<typeof setTimeout>> = Option.none()
+
+  const clearMirrorTimer = (): void => {
+    if (Option.isSome(mirrorTimer)) {
+      clearTimeout(mirrorTimer.value)
+      mirrorTimer = Option.none()
+    }
+  }
+
+  const flushMirrorBuffer = (): Promise<void> =>
+    mirrorQueue.run(async () => {
+      clearMirrorTimer()
+      if (pendingMirrors.size === 0) return
+      const snapshot = [...pendingMirrors.values()]
+      pendingMirrors.clear()
+      const chunks: Array<{
+        readonly deploymentUrl: string
+        readonly secret: string
+        readonly jobs: ReadonlyArray<WireJob>
+      }> = []
+      for (const bucket of snapshot) {
+        const allJobs = [...bucket.jobs.values()]
+        for (let i = 0; i < allJobs.length; i += MIRROR_BATCH_LIMIT) {
+          chunks.push({
+            deploymentUrl: bucket.deploymentUrl,
+            secret: bucket.secret,
+            jobs: allJobs.slice(i, i + MIRROR_BATCH_LIMIT),
+          })
+        }
+      }
+      await Promise.all(
+        chunks.map(async (chunk) => {
+          try {
+            await rt.mirror(chunk)
+          } catch {}
+        }),
+      )
+    })
+
   /** Best-effort mirror of a job's state to the Convex control plane.
    *  Gated on Cloud Sync config; the local ledger remains authoritative.
    *
@@ -574,14 +656,32 @@ export const makeCloudUpload = (deps: CloudUploadDeps): CloudUpload => {
    */
   const mirrorUploadJob = async (settings: Settings, job: UploadJob): Promise<void> => {
     if (!isSyncConfigured(settings) || settings.cloudDeviceId === '') return
-    try {
-      await rt.mirror({
+    const wire = toWireUploadJob(job, settings.cloudDeviceId, nowFn())
+    const bucketKey = `${settings.convexUrl}\0${settings.convexSyncSecret}`
+    let bucket = pendingMirrors.get(bucketKey)
+    if (bucket === undefined) {
+      bucket = {
         deploymentUrl: settings.convexUrl,
-        jobs: [toWireUploadJob(job, settings.cloudDeviceId, nowFn())],
         secret: settings.convexSyncSecret,
-      })
-    } catch {
-      /* control-plane mirror is best-effort; the local ledger is the source of truth */
+        jobs: new Map(),
+      }
+      pendingMirrors.set(bucketKey, bucket)
+    }
+    const existing = bucket.jobs.get(wire.jobId)
+    if (existing === undefined || wire.at >= existing.at) {
+      bucket.jobs.set(wire.jobId, wire)
+    }
+    if (bucket.jobs.size >= MIRROR_BATCH_LIMIT) {
+      await flushMirrorBuffer()
+      return
+    }
+    if (Option.isNone(mirrorTimer)) {
+      mirrorTimer = Option.some(
+        setTimeout(() => {
+          mirrorTimer = Option.none()
+          void flushMirrorBuffer()
+        }, MIRROR_COALESCE_MS),
+      )
     }
   }
 
@@ -724,33 +824,37 @@ export const makeCloudUpload = (deps: CloudUploadDeps): CloudUpload => {
     if (!settings.cloudUploadEnabled) return
     await loadUploaded()
     let ranOut = false
-    // oxlint-disable no-await-in-loop -- FIFO: each job is processed sequentially
-    for (let guard = 0; guard < maxDrainPerPass; guard += 1) {
-      const now = nowFn()
-      const ledger = await readLedger()
-      const job = readyJobs(ledger, now).find((candidate) => !authPaused.has(candidate.provider))
-      if (job === undefined) {
-        if (capJobs(ledger) !== ledger) await updateLedger((current) => capJobs(current))
-        ranOut = true
-        break
+    try {
+      // oxlint-disable no-await-in-loop -- FIFO: each job is processed sequentially
+      for (let guard = 0; guard < maxDrainPerPass; guard += 1) {
+        const now = nowFn()
+        const ledger = await readLedger()
+        const job = readyJobs(ledger, now).find((candidate) => !authPaused.has(candidate.provider))
+        if (job === undefined) {
+          if (capJobs(ledger) !== ledger) await updateLedger((current) => capJobs(current))
+          ranOut = true
+          break
+        }
+
+        // Provider disconnected mid-flight: fail the job so it backs off → dies,
+        // rather than spinning forever as perpetually-ready.
+        if (!isProviderConnected(settings, job.provider)) {
+          await failDisconnectedJob(job, settings, now)
+          continue
+        }
+
+        const leaseToken = await claimJob(job, settings, now)
+        if (leaseToken === undefined) continue
+
+        const executed = await runClaimedJob(job, leaseToken, settings, now)
+        if (executed === null) continue
+        settings = executed.settings
+        await settleClaimedJob(job, leaseToken, settings, executed.outcome)
       }
-
-      // Provider disconnected mid-flight: fail the job so it backs off → dies,
-      // rather than spinning forever as perpetually-ready.
-      if (!isProviderConnected(settings, job.provider)) {
-        await failDisconnectedJob(job, settings, now)
-        continue
-      }
-
-      const leaseToken = await claimJob(job, settings, now)
-      if (leaseToken === undefined) continue
-
-      const executed = await runClaimedJob(job, leaseToken, settings, now)
-      if (executed === null) continue
-      settings = executed.settings
-      await settleClaimedJob(job, leaseToken, settings, executed.outcome)
+      // oxlint-enable no-await-in-loop
+    } finally {
+      await flushMirrorBuffer()
     }
-    // oxlint-enable no-await-in-loop
 
     if (!ranOut) {
       // Guard hit with work likely remaining — continue on a fresh serialized task.
@@ -853,6 +957,10 @@ export const makeCloudUpload = (deps: CloudUploadDeps): CloudUpload => {
       [f.account]: '',
       ...('folderId' in f && { [f.folderId]: '' }),
     })
+    if (provider === 'gdrive') {
+      if (rt.clearDriveFolderCache) await rt.clearDriveFolderCache()
+      else await folderCacheStore.set(null)
+    }
     return { ok: true }
   }
 

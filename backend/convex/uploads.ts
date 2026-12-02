@@ -27,8 +27,8 @@ const status = v.union(
 )
 
 const job = v.object({
-  jobId: v.string(),
-  deviceId: v.string(),
+  jobId: v.optional(v.string()),
+  deviceId: v.optional(v.string()),
   requestId: v.string(),
   provider,
   status,
@@ -66,16 +66,30 @@ const uploadJobDoc = v.object({
  * rows written, not input array entries that would have written.
  */
 export const recordUploadJobs = mutation({
-  args: { jobs: v.array(job), secret: v.string() },
+  args: { jobs: v.array(job), secret: v.string(), deviceId: v.optional(v.string()) },
   returns: v.object({ received: v.number(), upserted: v.number() }),
-  handler: async (ctx, { jobs, secret }) => {
+  handler: async (ctx, { jobs, secret, deviceId }) => {
     assertSecret(secret)
 
-    const deduped = new Map<string, (typeof jobs)[0]>()
+    type NormalizedJob = Omit<(typeof jobs)[number], 'jobId' | 'deviceId'> & {
+      jobId: string
+      deviceId: string
+    }
+    const deduped = new Map<string, NormalizedJob>()
     for (const j of jobs) {
-      const existing = deduped.get(j.jobId)
-      if (!existing || j.at >= existing.at) {
-        deduped.set(j.jobId, j)
+      const resolvedDeviceId = j.deviceId ?? deviceId
+      if (resolvedDeviceId === undefined || resolvedDeviceId === '') {
+        throw new Error('uploads:recordUploadJobs missing deviceId')
+      }
+      const resolvedJobId = j.jobId ?? `${resolvedDeviceId}/${j.requestId}/${j.provider}`
+      const normalized: NormalizedJob = {
+        ...j,
+        jobId: resolvedJobId,
+        deviceId: resolvedDeviceId,
+      }
+      const existing = deduped.get(resolvedJobId)
+      if (!existing || normalized.at >= existing.at) {
+        deduped.set(resolvedJobId, normalized)
       }
     }
 

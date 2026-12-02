@@ -11,7 +11,12 @@ import {
   type CloudRuntimePort,
   type CloudUploadDeps,
 } from './cloud-upload'
-import { Settings as SettingsSchema, type Settings, type JsonValue } from '@/packages/schema'
+import {
+  isJsonObject,
+  Settings as SettingsSchema,
+  type Settings,
+  type JsonValue,
+} from '@/packages/schema'
 import { PROVIDERS } from '@/packages/cloud/provider'
 import {
   decodeLedger,
@@ -30,6 +35,8 @@ import type { UploadOutcome, UploadTarget } from '@/packages/cloud/types'
 // orchestration the reducer can't: the claim→lease→upload→record→cap→mirror drain,
 // disconnect-mid-flight, the re-kick, backoff-wake gating, and the OAuth wiring.
 
+const isStringBody = (body: BodyInit | null | undefined): body is string => typeof body === 'string'
+const isJsonString = (value: JsonValue | undefined): value is string => typeof value === 'string'
 const NOW = 1_000_000
 const tick = () => sleep(0)
 const baseSettings: Settings = Schema.decodeUnknownSync(SettingsSchema)({})
@@ -1762,5 +1769,221 @@ describe('drainUploadJobs — auth pause and Retry-After (#113)', () => {
     expect((await cu.cloudUploadStatus()).lastError).toBe(
       'Provider rate-limited the upload — retrying with backoff.',
     )
+  })
+})
+
+describe('batched upload-job mirroring and compact wire payload', () => {
+  const mirrorOn = {
+    cloudSyncEnabled: true,
+    convexUrl: 'https://x.convex.cloud',
+    convexSyncSecret: 'sek',
+    cloudDeviceId: 'dev-1',
+  }
+
+  it('coalesces multiple jobs in a drain into one batched mirror POST', async () => {
+    const ledger = fakeLedger(seedJobs(5))
+    const batches: number[] = []
+    const mirror = vi.fn<CloudRuntimePort['mirror']>(async ({ jobs }) => {
+      batches.push(jobs.length)
+    })
+    const cu = makeCU({
+      ledger,
+      runtime: fakeRuntime({ mirror }),
+      getSettings: async () => connected(mirrorOn),
+    })
+
+    await cu.drainUploadJobs()
+
+    expect(mirror).toHaveBeenCalledTimes(1)
+    expect(batches).toEqual([5])
+  })
+
+  it('chunks large drains at 64 jobs per POST and deduplicates by jobId keeping latest at', async () => {
+    const ledger = fakeLedger(seedJobs(65))
+    const batches: number[] = []
+    const mirror = vi.fn<CloudRuntimePort['mirror']>(async ({ jobs }) => {
+      batches.push(jobs.length)
+    })
+    const cu = makeCU({
+      ledger,
+      runtime: fakeRuntime({ mirror }),
+      getSettings: async () => connected(mirrorOn),
+    })
+
+    await cu.drainUploadJobs()
+
+    expect(mirror).toHaveBeenCalledTimes(2)
+    expect(batches).toEqual([64, 1])
+
+    let clock = NOW
+    let attempt = 0
+    const dedupedLedger = fakeLedger(seedJobs(1))
+    const dedupedMirror = vi.fn<CloudRuntimePort['mirror']>(async () => {})
+    const cuDedup = makeCU({
+      now: () => {
+        clock += 1
+        return clock
+      },
+      random: () => 0,
+      ledger: dedupedLedger,
+      getSettings: async () => connected(mirrorOn),
+      runtime: fakeRuntime({
+        mirror: dedupedMirror,
+        uploadDrive: async () => {
+          attempt += 1
+          if (attempt === 1)
+            return { kind: 'failure', reason: 'drive HTTP 503', status: 503, transient: true }
+          return ok()
+        },
+      }),
+    })
+
+    await cuDedup.drainUploadJobs()
+    expect(dedupedMirror).toHaveBeenCalledTimes(1)
+    expect(dedupedMirror.mock.calls[0]![0].jobs).toHaveLength(1)
+    expect(dedupedMirror.mock.calls[0]![0].jobs[0]!.status).toBe('succeeded')
+  })
+
+  it('flushes via the 20ms coalesce timer during a slow drain', async () => {
+    const ledger = fakeLedger(seedJobs(2))
+    const mirror = vi.fn<CloudRuntimePort['mirror']>(async () => {})
+    let uploads = 0
+    const cu = makeCU({
+      ledger,
+      getSettings: async () => connected(mirrorOn),
+      runtime: fakeRuntime({
+        mirror,
+        uploadDrive: async () => {
+          uploads += 1
+          if (uploads === 2) await sleep(35)
+          return ok()
+        },
+      }),
+    })
+
+    await cu.drainUploadJobs()
+
+    expect(mirror).toHaveBeenCalledTimes(2)
+    expect(mirror.mock.calls[0]![0].jobs[0]!.requestId).toBe('m0')
+    expect(mirror.mock.calls[1]![0].jobs[0]!.requestId).toBe('m1')
+  })
+
+  it('sends top-level deviceId and omits per-job deviceId/jobId, and persists/clears Drive folder cache', async () => {
+    const folderCache = fakeLedger()
+    const convexPosts: Array<{ readonly path: string; readonly args: Record<string, JsonValue> }> =
+      []
+    let folderCreates = 0
+    let currentSettings = connected({ ...mirrorOn, gdriveFolderId: 'root-1' })
+
+    const makeFetch = () =>
+      vi.fn<typeof fetch>(async (url, init) => {
+        const endpoint = url instanceof URL ? url.href : url instanceof Request ? url.url : url
+        if (endpoint === 'https://x.convex.cloud/api/mutation') {
+          const parsed: JsonValue = isStringBody(init?.body) ? JSON.parse(init.body) : null
+          if (
+            isJsonObject(parsed) &&
+            isJsonString(parsed.path) &&
+            parsed.args !== undefined &&
+            isJsonObject(parsed.args)
+          ) {
+            convexPosts.push({ path: parsed.path, args: parsed.args })
+          }
+          return new Response(
+            JSON.stringify({ status: 'success', value: { received: 2, upserted: 2 } }),
+            {
+              status: 200,
+            },
+          )
+        }
+        if (endpoint.startsWith('https://video.twimg.com/')) {
+          return new Response(new Uint8Array([1, 2, 3]), {
+            status: 200,
+            headers: { 'content-type': 'video/mp4', 'content-length': '3' },
+          })
+        }
+        if (
+          endpoint.includes('/drive/v3/files?') &&
+          !endpoint.includes('/upload/') &&
+          (init?.method ?? 'GET') === 'GET'
+        ) {
+          return new Response(JSON.stringify({ files: [] }), { status: 200 })
+        }
+        if (
+          endpoint.includes('/drive/v3/files?') &&
+          !endpoint.includes('/upload/') &&
+          init?.method === 'POST'
+        ) {
+          folderCreates += 1
+          return new Response(JSON.stringify({ id: `folder-${folderCreates}` }), { status: 200 })
+        }
+        if (endpoint.includes('/upload/drive/v3/files')) {
+          return new Response(JSON.stringify({ id: 'file-1' }), { status: 200 })
+        }
+        if (endpoint === 'https://oauth2.googleapis.com/revoke') {
+          return new Response('', { status: 200 })
+        }
+        return new Response('unexpected', { status: 500 })
+      })
+
+    const cu1 = makeCloudUpload({
+      queueError: () => () => {},
+      getSettings: async () => currentSettings,
+      setSettings: async (patch) => {
+        currentSettings = { ...currentSettings, ...patch }
+        return currentSettings
+      },
+      fetchImpl: makeFetch(),
+      getBackfillRecords: async () => [],
+      now: () => NOW,
+      ledger: fakeLedger(seedJobs(2)),
+      uploaded: fakeUploaded(),
+      folderCache,
+      alarms: fakeAlarms(),
+      badge: fakeBadge(),
+      authFlow: fakeAuthFlow(),
+      random: () => 1,
+    })
+
+    await cu1.drainUploadJobs()
+
+    expect(folderCreates).toBe(1)
+    expect(convexPosts).toHaveLength(1)
+    expect(convexPosts[0]!.path).toBe('uploads:recordUploadJobs')
+    expect(convexPosts[0]!.args.deviceId).toBe('dev-1')
+    const wireJobs = convexPosts[0]!.args.jobs
+    expect(Array.isArray(wireJobs)).toBe(true)
+    if (!Array.isArray(wireJobs)) throw new Error('expected array')
+    expect(wireJobs).toHaveLength(2)
+    const firstWireJob = wireJobs[0]
+    expect(firstWireJob !== undefined && isJsonObject(firstWireJob)).toBe(true)
+    if (firstWireJob === undefined || !isJsonObject(firstWireJob))
+      throw new Error('expected object')
+    expect(firstWireJob.deviceId).toBeUndefined()
+    expect(firstWireJob.jobId).toBeUndefined()
+
+    const cu2 = makeCloudUpload({
+      queueError: () => () => {},
+      getSettings: async () => currentSettings,
+      setSettings: async (patch) => {
+        currentSettings = { ...currentSettings, ...patch }
+        return currentSettings
+      },
+      fetchImpl: makeFetch(),
+      getBackfillRecords: async () => [],
+      now: () => NOW,
+      ledger: fakeLedger(seedJobs(1)),
+      uploaded: fakeUploaded(),
+      folderCache,
+      alarms: fakeAlarms(),
+      badge: fakeBadge(),
+      authFlow: fakeAuthFlow(),
+      random: () => 1,
+    })
+
+    await cu2.drainUploadJobs()
+    expect(folderCreates).toBe(1)
+
+    await cu2.disconnectProvider('gdrive')
+    expect(folderCache.value).toBeNull()
   })
 })

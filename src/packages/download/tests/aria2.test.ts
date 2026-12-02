@@ -54,6 +54,16 @@ const runAddUri = (
 const isStringBody = (body: BodyInit | null | undefined): body is string => typeof body === 'string'
 
 /** Parse the JSON body this port actually POSTed, for asserting on the envelope. */
+const runAddUris = (
+  port: Required<Aria2RpcPort>,
+  layer: Layer.Layer<FetchService>,
+  items: ReadonlyArray<{
+    readonly urls: ReadonlyArray<string>
+    readonly options: Record<string, string>
+  }>,
+): Promise<ReadonlyArray<string>> =>
+  Effect.runPromise(port.addUris(items).pipe(Effect.provide(layer)))
+
 const parsedRequestBody = (init: RequestInit | undefined) => {
   const body = init?.body
   if (!isStringBody(body)) throw new Error('expected a string request body')
@@ -129,6 +139,12 @@ describe('makeAria2Strategy', () => {
     const port: Aria2RpcPort = { addUri: () => Effect.die(new Error('boom')) }
     const exit = await Effect.runPromiseExit(makeAria2Strategy(port, split8, noFetch).save(req))
     expect(Exit.isFailure(exit)).toBe(true)
+
+    const strPort: Aria2RpcPort = { addUri: () => Effect.die('string defect') }
+    const strExit = await Effect.runPromiseExit(
+      makeAria2Strategy(strPort, split8, noFetch).save(req),
+    )
+    expect(Exit.isFailure(strExit)).toBe(true)
   })
 })
 
@@ -170,6 +186,11 @@ describe('makeAria2RpcPort', () => {
     const { layer } = makeFetch(() => new Response(JSON.stringify({})))
     await expect(
       runAddUri(makeAria2RpcPort({ rpcUrl: 'http://x', secret: '' }), layer),
+    ).rejects.toThrow('malformed')
+
+    const nonObj = makeFetch(() => new Response(JSON.stringify(null)))
+    await expect(
+      runAddUri(makeAria2RpcPort({ rpcUrl: 'http://x', secret: '' }), nonObj.layer),
     ).rejects.toThrow('malformed')
   })
 
@@ -250,5 +271,119 @@ describe('real-world: aria2 end-to-end with a twimg video', () => {
     const port = makeAria2RpcPort({ rpcUrl: 'http://localhost:6800/jsonrpc', secret: '' })
     const exit = await Effect.runPromiseExit(makeAria2Strategy(port, split8, layer).save(videoReq))
     expect(Exit.isFailure(exit)).toBe(true)
+  })
+})
+
+describe('makeAria2RpcPort.addUris batching', () => {
+  it('returns [] immediately with 0 HTTP calls for an empty batch', async () => {
+    const { layer, calls } = makeFetch(() => new Response('unexpected', { status: 500 }))
+    const port = makeAria2RpcPort({ rpcUrl: 'http://localhost:6800/jsonrpc', secret: '' })
+    await expect(runAddUris(port, layer, [])).resolves.toEqual([])
+    expect(calls).toHaveLength(0)
+  })
+
+  it('delegates a 1-item batch to single addUri with id xmd', async () => {
+    const { layer, calls } = makeFetch(
+      () => new Response(JSON.stringify({ id: 'xmd', result: 'gid1' })),
+    )
+    const port = makeAria2RpcPort({ rpcUrl: 'http://localhost:6800/jsonrpc', secret: 'S' })
+    await expect(
+      runAddUris(port, layer, [{ urls: ['https://x/1.mp4'], options: { out: '1.mp4' } }]),
+    ).resolves.toEqual(['gid1'])
+    expect(calls).toHaveLength(1)
+    expect(parsedRequestBody(calls[0]!.init)).toEqual({
+      jsonrpc: '2.0',
+      id: 'xmd',
+      method: 'aria2.addUri',
+      params: ['token:S', ['https://x/1.mp4'], { out: '1.mp4' }],
+    })
+  })
+
+  it('batches 2+ items into one JSON-RPC 2.0 array POST and reorders results by id', async () => {
+    const { layer, calls } = makeFetch(
+      () =>
+        new Response(
+          JSON.stringify([
+            { jsonrpc: '2.0', id: 'xmd-2', result: 'gid-2' },
+            { jsonrpc: '2.0', id: 'xmd-0', result: 'gid-0' },
+            { jsonrpc: '2.0', id: 'xmd-1', result: 'gid-1' },
+          ]),
+        ),
+    )
+    const port = makeAria2RpcPort({ rpcUrl: 'http://localhost:6800/jsonrpc', secret: 'S' })
+    const gids = await runAddUris(port, layer, [
+      { urls: ['https://x/0.mp4'], options: { out: '0.mp4' } },
+      { urls: ['https://x/1.mp4'], options: { out: '1.mp4' } },
+      { urls: ['https://x/2.mp4'], options: { out: '2.mp4' } },
+    ])
+    expect(gids).toEqual(['gid-0', 'gid-1', 'gid-2'])
+    expect(calls).toHaveLength(1)
+    expect(parsedRequestBody(calls[0]!.init)).toEqual([
+      {
+        jsonrpc: '2.0',
+        id: 'xmd-0',
+        method: 'aria2.addUri',
+        params: ['token:S', ['https://x/0.mp4'], { out: '0.mp4' }],
+      },
+      {
+        jsonrpc: '2.0',
+        id: 'xmd-1',
+        method: 'aria2.addUri',
+        params: ['token:S', ['https://x/1.mp4'], { out: '1.mp4' }],
+      },
+      {
+        jsonrpc: '2.0',
+        id: 'xmd-2',
+        method: 'aria2.addUri',
+        params: ['token:S', ['https://x/2.mp4'], { out: '2.mp4' }],
+      },
+    ])
+  })
+
+  it('maps top-level and per-item batch errors to Aria2RpcError', async () => {
+    const port = makeAria2RpcPort({ rpcUrl: 'http://localhost:6800/jsonrpc', secret: '' })
+    const items = [
+      { urls: ['https://x/0.mp4'], options: {} },
+      { urls: ['https://x/1.mp4'], options: {} },
+    ]
+
+    await expect(
+      runAddUris(port, errorBody({ error: { code: 1, message: 'unauthorized' } }).layer, items),
+    ).rejects.toMatchObject({ _tag: 'Aria2RpcError', message: 'unauthorized', code: 1 })
+
+    await expect(runAddUris(port, errorBody({ nope: true }).layer, items)).rejects.toMatchObject({
+      _tag: 'Aria2RpcError',
+      message: 'aria2: malformed JSON-RPC response',
+    })
+
+    await expect(runAddUris(port, errorBody([42]).layer, items)).rejects.toMatchObject({
+      _tag: 'Aria2RpcError',
+      message: 'aria2: malformed JSON-RPC response',
+    })
+
+    await expect(
+      runAddUris(
+        port,
+        errorBody([
+          { id: 'xmd-0', result: 'g0' },
+          { id: 'xmd-1', error: { code: 5, message: 'bad' } },
+        ]).layer,
+        items,
+      ),
+    ).rejects.toMatchObject({ _tag: 'Aria2RpcError', message: 'bad', code: 5 })
+
+    await expect(
+      runAddUris(port, errorBody([{ result: 'g0' }, { id: 'xmd-1', result: 'g1' }]).layer, items),
+    ).rejects.toMatchObject({
+      _tag: 'Aria2RpcError',
+      message: 'aria2: malformed JSON-RPC response',
+    })
+
+    await expect(
+      runAddUris(port, errorBody([{ id: 'xmd-0', result: 'g0' }]).layer, items),
+    ).rejects.toMatchObject({
+      _tag: 'Aria2RpcError',
+      message: 'aria2: malformed JSON-RPC response',
+    })
   })
 })
