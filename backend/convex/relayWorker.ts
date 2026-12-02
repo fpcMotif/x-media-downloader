@@ -48,6 +48,7 @@ const CONFIRMED = /^bytes=0-(\d+)$/
 const STRONG_ETAG = /^"[^"\r\n]*"$/
 const HTTP_DATE = /^[A-Za-z]{3},\s\d{2}\s[A-Za-z]{3}\s\d{4}\s\d{2}:\d{2}:\d{2}\sGMT$/
 const MAX_IN_ACTION_MS = 90_000
+const MAX_PROBE_BATCH = 200
 const isValidValidator = (val: string): boolean => STRONG_ETAG.test(val) || HTTP_DATE.test(val)
 
 class RelayStopped extends Error {}
@@ -135,6 +136,35 @@ async function readChunk(response: Response, max: number): Promise<Uint8Array<Ar
   }
 }
 
+async function headLength(
+  sourceUrl: string,
+  fetchImpl: (url: string, init: RequestInit) => Promise<Response>,
+): Promise<number | null> {
+  const response = await fetchSource(
+    sourceUrl,
+    { method: 'HEAD', signal: AbortSignal.timeout(25_000) },
+    fetchImpl,
+    (url) => validateSourceUrl(url, hosts),
+  )
+  const length = Number(response.headers.get('content-length'))
+  await response.body?.cancel()
+  return response.ok && Number.isSafeInteger(length) && length > 0 ? length : null
+}
+
+async function parseMatchingPutFile(
+  response: Response,
+  fileId: string,
+  total: number | undefined,
+): Promise<boolean> {
+  if (total === undefined) return false
+  try {
+    const file = await jsonObject(response)
+    return !file.trashed && file.id === fileId && Number(file.size) === total
+  } catch {
+    return false
+  }
+}
+
 export const probe = action({
   args: { secret: v.string(), sourceUrl: v.string() },
   returns: v.union(v.number(), v.null()),
@@ -142,19 +172,34 @@ export const probe = action({
     assertSecret(secret)
     const reason = setupReason()
     if (reason) throw new Error(reason)
-    const response = await fetchSource(
-      sourceUrl,
-      { method: 'HEAD', signal: AbortSignal.timeout(25_000) },
-      async (url, init) => {
-        if (!(await ctx.runQuery(admissionAllowed, {})))
-          throw new Error('Relay admission is disabled, paused, or disconnected')
-        return await fetch(url, init)
-      },
-      (url) => validateSourceUrl(url, hosts),
+    return await headLength(sourceUrl, async (url, init) => {
+      if (!(await ctx.runQuery(admissionAllowed, {})))
+        throw new Error('Relay admission is disabled, paused, or disconnected')
+      return await fetch(url, init)
+    })
+  },
+})
+
+export const probeBatch = action({
+  args: { secret: v.string(), sourceUrls: v.array(v.string()) },
+  returns: v.array(v.union(v.number(), v.null())),
+  handler: async (ctx, { secret, sourceUrls }) => {
+    assertSecret(secret)
+    const reason = setupReason()
+    if (reason) throw new Error(reason)
+    if (sourceUrls.length === 0) return []
+    if (sourceUrls.length > MAX_PROBE_BATCH) throw new Error('Probe batch exceeds 200 items limit')
+    if (!(await ctx.runQuery(admissionAllowed, {})))
+      throw new Error('Relay admission is disabled, paused, or disconnected')
+    const uniqueUrls = [...new Set(sourceUrls)]
+    const entries = await Promise.all(
+      uniqueUrls.map(async (sourceUrl): Promise<readonly [string, number | null]> => [
+        sourceUrl,
+        await headLength(sourceUrl, (url, init) => fetch(url, init)),
+      ]),
     )
-    const length = Number(response.headers.get('content-length'))
-    await response.body?.cancel()
-    return response.ok && Number.isSafeInteger(length) && length > 0 ? length : null
+    const byUrl = new Map(entries)
+    return sourceUrls.map((sourceUrl) => byUrl.get(sourceUrl) ?? null)
   },
 })
 
@@ -216,6 +261,7 @@ export const run = internalAction({
         return await request(url, { ...init, headers })
       }
       const filename = job.path.split('/').pop()!
+      const hadFileId = Boolean(progress.fileId)
       if (!progress.fileId) {
         const response = await drive(`${DRIVE}/generateIds?count=1&space=drive&type=files`)
         if (!response.ok) throw new RelayFailure('Drive identity allocation failed')
@@ -243,13 +289,18 @@ export const run = internalAction({
         await persist(true, true)
         return true
       }
-      if (await inspect()) return null
+      if (hadFileId && (await inspect())) return null
       if (progress.session) {
         const response = await drive(sessionUrl(progress.session), {
           method: 'PUT',
           headers: { 'Content-Range': `bytes */${progress.total ?? '*'}`, 'Content-Length': '0' },
         })
         if (response.ok) {
+          if (await parseMatchingPutFile(response, progress.fileId!, progress.total)) {
+            progress.offset = progress.total!
+            await persist(true, true)
+            return null
+          }
           if (!(await inspect())) throw new RelayFailure('Drive completion not yet visible')
           return null
         }
@@ -359,6 +410,11 @@ export const run = internalAction({
         })
         progress.uploadedBytes += bytes.byteLength
         if (uploaded.ok) {
+          if (await parseMatchingPutFile(uploaded, progress.fileId!, progress.total)) {
+            progress.offset = progress.total!
+            await persist(true, true)
+            return null
+          }
           if (!(await inspect())) throw new RelayFailure('Drive completion awaits reconciliation')
           return null
         }

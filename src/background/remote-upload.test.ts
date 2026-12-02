@@ -265,16 +265,22 @@ describe('metadata-only queue acceptance', () => {
       onHistoryNotice: (notice: CloudHistoryNotice) => {
         notices.push(notice)
       },
-      fetchImpl: (async (_url, init) =>
-        Response.json({
+      fetchImpl: (async (_url, init) => {
+        const body = bodyText(init)
+        if (body.includes('relay:retryBatch')) {
+          return Response.json({ status: 'success', value: ['m1'] })
+        }
+        return Response.json({
           status: 'success',
-          value: bodyText(init).includes('relay:status')
+          value: body.includes('relay:status')
             ? [{ mediaId: 'm1', status: completed ? 'completed' : 'failed', at: 100 }]
             : { id: 'server-job', created: true },
-        })) satisfies typeof fetch,
+        })
+      }) satisfies typeof fetch,
     }
     await makeRemoteUpload(deps).record(settings, [item])
     await makeRemoteUpload(deps).reconcile()
+    await makeRemoteUpload(deps).retry()
     completed = true
     current = { ...settings, convexDriveEnabled: false, saveToDisk: true }
     const reopened = makeRemoteUpload(deps)
@@ -420,5 +426,286 @@ describe('metadata-only queue acceptance', () => {
 
     await remote.owns('m1')
     expect(get).toHaveBeenCalledTimes(2)
+  })
+
+  it('polls relay:statusCompact, skips failed rows until retry(), and falls back on missing statusCompact', async () => {
+    const store = memoryStore()
+    const calls: string[] = []
+    let failFallback = false
+    let serverStatus: 'failed' | 'completed' = 'failed'
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const body = bodyText(init)
+        calls.push(body)
+        if (body.includes('relay:statusCompact')) {
+          if (failFallback) {
+            return Response.json(
+              {
+                status: 'error',
+                errorMessage: "Could not find public function for 'relay:statusCompact'",
+              },
+              { status: 560 },
+            )
+          }
+          return Response.json({
+            status: 'success',
+            value: [{ mediaId: 'm1', status: serverStatus, at: 100 }],
+          })
+        }
+        if (body.includes('relay:status')) {
+          return Response.json({
+            status: 'success',
+            value: [{ mediaId: 'm1', status: serverStatus, at: 200 }],
+          })
+        }
+        if (body.includes('relay:retryBatch')) {
+          return Response.json({ status: 'success', value: ['m1'] })
+        }
+        return Response.json({ status: 'success', value: { id: 'job-1', created: true } })
+      },
+    })
+
+    await remote.record(settings, [item])
+    await remote.reconcile()
+    expect(calls.filter((c) => c.includes('relay:statusCompact'))).toHaveLength(1)
+    expect((await remote.summary()).dead).toBe(1)
+
+    await remote.reconcile()
+    expect(calls.filter((c) => c.includes('relay:statusCompact'))).toHaveLength(1)
+
+    await remote.retry()
+    expect((await remote.summary()).dead).toBe(0)
+    expect((await remote.summary()).pending).toBe(1)
+
+    failFallback = true
+    serverStatus = 'completed'
+    await remote.reconcile()
+    expect(calls.filter((c) => c.includes('relay:statusCompact'))).toHaveLength(2)
+    expect(calls.filter((c) => c.includes('"path":"relay:status"'))).toHaveLength(1)
+    expect((await remote.summary()).succeeded).toBe(1)
+  })
+
+  it('batches retry by deployment and device via relay:retryBatch and falls back to relay:retry', async () => {
+    const store = memoryStore()
+    await store.set([
+      {
+        mediaId: 'm1',
+        deviceId: 'device',
+        deploymentUrl: 'https://test.convex.cloud',
+        sourceUrl: 'https://pbs.twimg.com/media/m1.jpg',
+        path: 'twitter/m1.jpg',
+        contentType: 'image/jpeg',
+        accepted: true,
+        historyOutcome: 'failed',
+      },
+      {
+        mediaId: 'm2',
+        deviceId: 'device',
+        deploymentUrl: 'https://test.convex.cloud',
+        sourceUrl: 'https://pbs.twimg.com/media/m2.jpg',
+        path: 'twitter/m2.jpg',
+        contentType: 'image/jpeg',
+        accepted: true,
+        historyOutcome: 'failed',
+      },
+    ])
+    const paths: string[] = []
+    const retryBatchMediaIds: Array<ReadonlyArray<string>> = []
+    let useLegacy = false
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(bodyText(init))
+        paths.push(parsed.path)
+        if (parsed.path === 'relay:retryBatch') {
+          retryBatchMediaIds.push(parsed.args.mediaIds)
+          if (useLegacy) {
+            return Response.json(
+              {
+                status: 'error',
+                errorMessage: "Could not find public function for 'relay:retryBatch'",
+              },
+              { status: 560 },
+            )
+          }
+          return Response.json({ status: 'success', value: ['m1'] })
+        }
+        if (parsed.path === 'relay:retry') {
+          return Response.json({ status: 'success', value: parsed.args.mediaId === 'm2' })
+        }
+        return Response.json({ status: 'success', value: null })
+      },
+    })
+
+    await remote.retry()
+    expect(paths).toEqual(['relay:retryBatch'])
+    expect(retryBatchMediaIds[0]).toEqual(['m1', 'm2'])
+    const afterBatch = await remote.summary()
+    expect(afterBatch.pending).toBe(1)
+    expect(afterBatch.dead).toBe(1)
+
+    useLegacy = true
+    await remote.retry()
+    expect(paths).toEqual(['relay:retryBatch', 'relay:retryBatch', 'relay:retry'])
+    const afterFallback = await remote.summary()
+    expect(afterFallback.pending).toBe(2)
+    expect(afterFallback.dead).toBe(0)
+  })
+
+  it('caches relay:budget for 5s and invalidates on record, retry, control, and disconnect', async () => {
+    vi.useFakeTimers()
+    try {
+      let budgetCalls = 0
+      const store = memoryStore()
+      const remote = makeRemoteUpload({
+        getSettings: async () => settings,
+        store,
+        onHistoryNotice: () => {},
+        fetchImpl: async (_url, init) => {
+          const parsed = JSON.parse(bodyText(init))
+          if (parsed.path === 'relay:budget') {
+            budgetCalls += 1
+            return Response.json({
+              status: 'success',
+              value: { bytes: budgetCalls * 10, count: budgetCalls },
+            })
+          }
+          if (parsed.path === 'relay:retryBatch')
+            return Response.json({ status: 'success', value: ['m1'] })
+          return Response.json({ status: 'success', value: { id: 'job-1', created: true } })
+        },
+      })
+
+      expect(await remote.budget('2026-09-20')).toEqual({ bytes: 10, count: 1 })
+      expect(await remote.budget('2026-09-20')).toEqual({ bytes: 10, count: 1 })
+      expect(budgetCalls).toBe(1)
+
+      vi.advanceTimersByTime(5000)
+      expect(await remote.budget('2026-09-20')).toEqual({ bytes: 20, count: 2 })
+      expect(budgetCalls).toBe(2)
+
+      await remote.record(settings, [item])
+      expect(await remote.budget('2026-09-20')).toEqual({ bytes: 30, count: 3 })
+
+      await remote.control(true, true, true)
+      expect(await remote.budget('2026-09-20')).toEqual({ bytes: 40, count: 4 })
+
+      await remote.disconnect()
+      expect(await remote.budget('2026-09-20')).toEqual({ bytes: 50, count: 5 })
+
+      await store.set([
+        {
+          mediaId: 'm1',
+          deviceId: 'device',
+          deploymentUrl: 'https://test.convex.cloud',
+          sourceUrl: 'https://pbs.twimg.com/media/m1.jpg',
+          path: 'twitter/m1.jpg',
+          contentType: 'image/jpeg',
+          accepted: true,
+          historyOutcome: 'failed',
+        },
+      ])
+      await remote.retry()
+      expect(await remote.budget('2026-09-20')).toEqual({ bytes: 60, count: 6 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('coalesces concurrent probe() calls into relayWorker:probeBatch and falls back to probe', async () => {
+    const requests: Array<{ path: string; args: Record<string, JsonValue> }> = []
+    let legacy = false
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store: memoryStore(),
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(bodyText(init))
+        requests.push({ path: parsed.path, args: parsed.args })
+        if (parsed.path === 'relayWorker:probeBatch') {
+          if (legacy) {
+            return Response.json(
+              {
+                status: 'error',
+                errorMessage: "Could not find public function for 'relayWorker:probeBatch'",
+              },
+              { status: 560 },
+            )
+          }
+          return Response.json({ status: 'success', value: [111, null] })
+        }
+        return Response.json({
+          status: 'success',
+          value: parsed.args.sourceUrl === 'https://pbs.twimg.com/a.jpg' ? 222 : null,
+        })
+      },
+    })
+
+    const batchSizes = await Promise.all([
+      remote.probe('https://pbs.twimg.com/a.jpg'),
+      remote.probe('https://pbs.twimg.com/b.jpg'),
+      remote.probe('https://pbs.twimg.com/a.jpg'),
+    ])
+    expect(batchSizes).toEqual([111, null, 111])
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.path).toBe('relayWorker:probeBatch')
+    expect(requests[0]?.args.sourceUrls).toEqual([
+      'https://pbs.twimg.com/a.jpg',
+      'https://pbs.twimg.com/b.jpg',
+    ])
+
+    legacy = true
+    const fallbackSizes = await Promise.all([
+      remote.probe('https://pbs.twimg.com/a.jpg'),
+      remote.probe('https://pbs.twimg.com/b.jpg'),
+    ])
+    expect(fallbackSizes).toEqual([222, null])
+    expect(requests.filter((r) => r.path === 'relayWorker:probe')).toHaveLength(2)
+  })
+
+  it('sends top-level deviceId in relay:submitBatch and retries legacy per-item schema on validation error', async () => {
+    const calls: Array<{ args: Record<string, JsonValue> }> = []
+    let rejectTopLevel = true
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store: memoryStore(),
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(bodyText(init))
+        calls.push({ args: parsed.args })
+        if (rejectTopLevel) {
+          rejectTopLevel = false
+          return Response.json(
+            {
+              status: 'error',
+              errorMessage: 'ArgumentValidationError: Object contains extra field `deviceId`',
+            },
+            { status: 560 },
+          )
+        }
+        return Response.json({
+          status: 'success',
+          value: [
+            { mediaId: 'm1', id: 'job-1', created: true },
+            { mediaId: 'm2', id: 'job-2', created: true },
+          ],
+        })
+      },
+    })
+    const item2 = {
+      ...item,
+      item: { ...item.item, id: 'm2', url: 'https://pbs.twimg.com/media/m2.jpg' },
+      filename: 'twitter/m2.jpg',
+    }
+    const accepted = await remote.record(settings, [item, item2])
+    expect(accepted).toEqual(['m1', 'm2'])
+    expect(calls).toHaveLength(2)
+    expect(calls[0]?.args.deviceId).toBe('device')
+    expect(calls[1]?.args.deviceId).toBeUndefined()
   })
 })
