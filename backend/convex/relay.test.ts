@@ -42,6 +42,29 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it('requeues only eligible failures once per batch', async () => {
+  const t = convexTest(schema, modules)
+  const retryBatch = makeFunctionReference<'mutation'>('relay:retryBatch')
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const first = await t.mutation(submit, input)
+  const capped = await t.mutation(submit, { ...input, mediaId: 'capped' })
+  await t.run(async (ctx) => {
+    await ctx.db.patch(first.id, { status: 'failed' })
+    await ctx.db.patch(capped.id, { status: 'failed', failures: 100 })
+  })
+  const args = {
+    secret,
+    deviceId: input.deviceId,
+    mediaIds: ['image', 'image', 'capped', 'missing'],
+  }
+  expect(await t.mutation(retryBatch, args)).toBe(1)
+  expect(await t.mutation(retryBatch, args)).toBe(0)
+  await expect(t.mutation(retryBatch, { ...args, secret: 'bad' })).rejects.toThrow()
+  await expect(
+    t.mutation(retryBatch, { ...args, mediaIds: Array(201).fill('a') }),
+  ).rejects.toThrow()
+})
+
 it('authenticates durable idempotent acceptance and keeps sessions private', async () => {
   const t = convexTest(schema, modules)
   await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })

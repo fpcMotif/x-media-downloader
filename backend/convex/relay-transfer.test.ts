@@ -19,7 +19,7 @@ const submit = makeFunctionReference<
   },
   { id: Id<'relay_jobs'>; created: boolean }
 >('relay:submit')
-const run = makeFunctionReference<'action', { id: Id<'relay_jobs'> }, null>('relayWorker:run')
+const run = makeFunctionReference<'action', { id?: Id<'relay_jobs'> }, null>('relayWorker:run')
 const status = makeFunctionReference<'query'>('relay:status')
 const control = makeFunctionReference<'mutation'>('relay:control')
 const secret = 'test-secret'
@@ -539,5 +539,64 @@ it('yields safely when approaching deadline and resumes remaining chunks on next
   const finalResult = await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })
   expect(finalResult).toEqual([
     expect.objectContaining({ status: 'completed', offset: source.length, fileId: 'stable-file' }),
+  ])
+})
+
+it('does not poison sibling jobs when one claimed job exceeds maxElapsedMs around shared token/identity flights', async () => {
+  vi.stubEnv('RELAY_MAX_ELAPSED_MS', '10000')
+  const t = convexTest(schema, modules)
+  const source = new Uint8Array([2, 4, 6, 8])
+  const completedIds = new Set<string>()
+  const t0 = Date.now()
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (url.includes('oauth2.googleapis.com')) {
+      vi.setSystemTime(t0 + 11_000)
+      return Response.json({ access_token: 'access' })
+    }
+    if (url.includes('generateIds')) return Response.json({ ids: ['file-2', 'file-1'] })
+    const fileMatch = /\/drive\/v3\/files\/([^?]+)/.exec(url)
+    if (fileMatch && (!init.method || init.method === 'GET')) {
+      const fileId = fileMatch[1]!
+      return completedIds.has(fileId)
+        ? Response.json({ id: fileId, size: String(source.byteLength), trashed: false })
+        : new Response(null, { status: 404 })
+    }
+    if (url.includes('pbs.twimg.com'))
+      return new Response(source, {
+        headers: { 'Content-Length': String(source.byteLength), ETag: '"shared-flight-etag"' },
+      })
+    if (init.method === 'POST') {
+      const body: { id: string } = JSON.parse(String(init.body))
+      return new Response(null, {
+        headers: {
+          Location: `https://www.googleapis.com/upload/drive/v3/files?upload_id=${body.id}`,
+        },
+      })
+    }
+    if (init.method === 'PUT' && init.body instanceof Uint8Array) {
+      const fileId = new URL(url).searchParams.get('upload_id')!
+      completedIds.add(fileId)
+      return Response.json({ id: fileId, size: String(init.body.byteLength) })
+    }
+    throw new Error(`Unexpected HTTP request: ${url}`)
+  })
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  await t.mutation(submit, { ...input, mediaId: 'expired-job', path: 'expired.jpg' })
+  vi.setSystemTime(t0 + 8_000)
+  await t.mutation(submit, { ...input, mediaId: 'healthy-job', path: 'healthy.jpg' })
+  vi.setSystemTime(t0 + 9_000)
+  await t.action(run, {})
+  const results = await t.query(status, {
+    secret,
+    deviceId: 'device',
+    mediaIds: ['expired-job', 'healthy-job'],
+  })
+  expect(results).toEqual([
+    expect.objectContaining({
+      mediaId: 'expired-job',
+      status: 'failed',
+      error: 'Elapsed-time limit reached',
+    }),
+    expect.objectContaining({ mediaId: 'healthy-job', status: 'completed' }),
   ])
 })

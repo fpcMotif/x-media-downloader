@@ -36,6 +36,7 @@ const BatchItemResult = Schema.Struct({
 const BatchAcceptance = Schema.Array(BatchItemResult)
 const ProbedSizes = Schema.Array(Schema.NullOr(Schema.Number))
 const PROBE_BATCH = 200
+const SUBMIT_BATCH = 200
 const Setup = Schema.Struct({ available: Schema.Boolean, reason: Schema.NullOr(Schema.String) })
 const Status = Schema.Array(
   Schema.Struct({
@@ -199,7 +200,7 @@ export function makeRemoteUpload(deps: {
       throw error
     }
   }
-  const submitBatch = async (
+  const submitChunk = async (
     settings: Settings,
     receipts: ReadonlyArray<Receipt>,
     isNewByMediaId: ReadonlyMap<string, boolean>,
@@ -269,6 +270,27 @@ export function makeRemoteUpload(deps: {
       }
       throw error
     }
+  }
+  const submitBatch = async (
+    settings: Settings,
+    receipts: ReadonlyArray<Receipt>,
+    isNewByMediaId: ReadonlyMap<string, boolean>,
+  ): Promise<ReadonlyArray<string>> => {
+    if (receipts.length === 0) return []
+    if (receipts.length <= SUBMIT_BATCH)
+      return await submitChunk(settings, receipts, isNewByMediaId)
+    const chunks = Array.from({ length: Math.ceil(receipts.length / SUBMIT_BATCH) }, (_, index) =>
+      receipts.slice(index * SUBMIT_BATCH, (index + 1) * SUBMIT_BATCH),
+    )
+    const created: string[] = []
+    const runChunk = async (index: number): Promise<void> => {
+      const chunk = chunks[index]
+      if (!chunk) return
+      created.push(...(await submitChunk(settings, chunk, isNewByMediaId)))
+      await runChunk(index + 1)
+    }
+    await runChunk(0)
+    return created
   }
   const record = (settings: Settings, items: ReadonlyArray<UploadCandidate>) =>
     queue.run(async () => {
@@ -403,29 +425,58 @@ export function makeRemoteUpload(deps: {
       connected: false,
     })
   }
+  const retryChunk = async (settings: Settings, rows: Receipt[]): Promise<void> => {
+    const first = rows[0]
+    if (!first) return
+    const { deviceId } = first
+    if (rows.length > 1) {
+      try {
+        await call(
+          settings,
+          'mutation',
+          'relay:retryBatch',
+          { deviceId, mediaIds: rows.map((row) => row.mediaId) },
+          first,
+        )
+        return
+      } catch (error) {
+        if (
+          !(error instanceof ConvexFunctionError) ||
+          !error.message.includes('Could not find public function') ||
+          !error.message.includes('relay:retryBatch')
+        )
+          throw error
+      }
+    }
+    await Promise.all(
+      rows.map((row) =>
+        call(settings, 'mutation', 'relay:retry', { deviceId, mediaId: row.mediaId }, row),
+      ),
+    )
+  }
   const retry = () =>
     queue.run(async () => {
       const settings = await deps.getSettings()
       const rows = (await read()).filter((row) => !row.accepted || row.historyOutcome === 'failed')
-      const unaccepted = rows.filter((row) => !row.accepted)
-      const submitNext = async (index: number): Promise<void> => {
-        const row = unaccepted[index]
-        if (!row) return
-        await submit(settings, row)
-        await submitNext(index + 1)
-      }
-      await submitNext(0)
-      await Promise.all(
-        rows.map((row) =>
-          call(
-            settings,
-            'mutation',
-            'relay:retry',
-            { deviceId: row.deviceId, mediaId: row.mediaId },
-            row,
-          ),
+      const groups = Map.groupBy(rows, (row) =>
+        JSON.stringify([row.deploymentUrl, row.deviceId, row.syncSecret]),
+      )
+      const batches = [...groups.values()].flatMap((group) =>
+        Array.from({ length: Math.ceil(group.length / SUBMIT_BATCH) }, (_, index) =>
+          group.slice(index * SUBMIT_BATCH, (index + 1) * SUBMIT_BATCH),
         ),
       )
+      const pending: Receipt[][] = []
+      const recover = async (index: number): Promise<void> => {
+        const batch = batches[index]
+        if (!batch) return
+        const uncertain = batch.filter((row) => !row.accepted)
+        const created = new Set(await submitChunk(settings, uncertain, new Map()))
+        pending.push(batch.filter((row) => !created.has(row.mediaId)))
+        await recover(index + 1)
+      }
+      await recover(0)
+      await Promise.all(pending.map(async (batch) => retryChunk(settings, batch)))
     })
   const summary = async (): Promise<UploadSummary> => {
     const rows = await read()

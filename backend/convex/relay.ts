@@ -332,23 +332,45 @@ export const status = query({
   },
 })
 
+async function retryJobs(ctx: MutationCtx, deviceId: string, mediaIds: string[]) {
+  if (mediaIds.length > MAX_BATCH_ITEMS) throw new Error('Batch exceeds 200 items limit')
+  const c = await controls(ctx)
+  if (!c.connected || !c.enabled) return 0
+  const now = Date.now()
+  const jobs = await Promise.all(
+    [...new Set(mediaIds)].map((mediaId) =>
+      ctx.db
+        .query('relay_jobs')
+        .withIndex('by_device_media', (q) => q.eq('deviceId', deviceId).eq('mediaId', mediaId))
+        .unique(),
+    ),
+  )
+  const patches = []
+  for (const job of jobs) {
+    if (!job || job.status !== 'failed' || job.epoch !== c.epoch) continue
+    if (now - job.acceptedAt >= job.maxElapsedMs || job.failures >= job.maxRetries) continue
+    patches.push(ctx.db.patch(job._id, { status: 'queued', error: undefined, nextAt: now }))
+  }
+  await Promise.all(patches)
+  await startWorkers(ctx, patches.length)
+  return patches.length
+}
+
+export const retryBatch = mutation({
+  args: { secret: v.string(), deviceId: v.string(), mediaIds: v.array(v.string()) },
+  returns: v.number(),
+  handler: async (ctx, { secret, deviceId, mediaIds }) => {
+    assertSecret(secret)
+    return await retryJobs(ctx, deviceId, mediaIds)
+  },
+})
+
 export const retry = mutation({
   args: { secret: v.string(), deviceId: v.string(), mediaId: v.string() },
   returns: v.boolean(),
   handler: async (ctx, { secret, deviceId, mediaId }) => {
     assertSecret(secret)
-    const job = await ctx.db
-      .query('relay_jobs')
-      .withIndex('by_device_media', (q) => q.eq('deviceId', deviceId).eq('mediaId', mediaId))
-      .unique()
-    const c = await controls(ctx)
-    if (!job || job.status !== 'failed' || !c.connected || !c.enabled || job.epoch !== c.epoch)
-      return false
-    if (Date.now() - job.acceptedAt >= job.maxElapsedMs || job.failures >= job.maxRetries)
-      return false
-    await ctx.db.patch(job._id, { status: 'queued', error: undefined, nextAt: Date.now() })
-    await ctx.scheduler.runAfter(0, worker, { id: job._id })
-    return true
+    return (await retryJobs(ctx, deviceId, [mediaId])) > 0
   },
 })
 

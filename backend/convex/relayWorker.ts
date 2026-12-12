@@ -228,6 +228,80 @@ export const run = internalAction({
       pausedUntil = Math.max(pausedUntil, Date.now() + Math.min(wait, THROTTLE_MAX_MS))
       slots = Math.max(1, slots >> 1)
     }
+    const workerFetch = async (url: string, init: RequestInit = {}) => {
+      if (deadline.aborted) throw new RelayStopped('Relay stopped at the action deadline')
+      return await fetch(url, {
+        ...init,
+        redirect: 'manual',
+        signal: AbortSignal.any([deadline, AbortSignal.timeout(25_000)]),
+      })
+    }
+    const sendWith = async (
+      perform: (url: string, init?: RequestInit) => Promise<Response>,
+      token: string,
+      url: string,
+      init: RequestInit = {},
+    ) => {
+      const headers = new Headers(init.headers)
+      headers.set('Authorization', `Bearer ${token}`)
+      await pause()
+      return await perform(url, { ...init, headers })
+    }
+    const driveWith = async (
+      perform: (url: string, init?: RequestInit) => Promise<Response>,
+      token: string,
+      url: string,
+      init: RequestInit = {},
+    ) => {
+      for (let attempt = 0; ; attempt++) {
+        const response = await sendWith(perform, token, url, init)
+        if (!(await isThrottled(response))) return response
+        await response.body?.cancel()
+        backOff(response, attempt)
+        if (attempt >= THROTTLE_RETRIES) throw new RelayThrottled('Drive rate limit persisted')
+      }
+    }
+    const workerDrive = (token: string, url: string, init: RequestInit = {}) =>
+      driveWith(workerFetch, token, url, init)
+    const fetchToken = (): Promise<string> => {
+      tokenFlight ??= (async () => {
+        const response = await workerFetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            client_id: process.env.RELAY_DRIVE_CLIENT_ID ?? '',
+            client_secret: process.env.RELAY_DRIVE_CLIENT_SECRET ?? '',
+            refresh_token: process.env.RELAY_DRIVE_REFRESH_TOKEN ?? '',
+          }),
+        })
+        if (!response.ok) throw new RelayFailure('Backend Drive authorization failed', true)
+        return requiredString((await jsonObject(response)).access_token)
+      })().catch((error: Error) => {
+        tokenFlight = undefined
+        throw error
+      })
+      return tokenFlight
+    }
+    const allocateIdentities = (token: string): Promise<void> => {
+      identityDemand++
+      identityFlight ??= (async () => {
+        await Promise.resolve()
+        const count = Math.min(identityDemand * ID_OVERASK, ID_BATCH_MAX)
+        identityDemand = 0
+        const response = await workerDrive(
+          token,
+          `${DRIVE}/generateIds?count=${count}&space=drive&type=files`,
+        )
+        if (!response.ok) throw new RelayFailure('Drive identity allocation failed')
+        const ids = (await jsonObject(response)).ids
+        if (!Array.isArray(ids) || ids.length < 1)
+          throw new RelayFailure('Invalid Drive identities')
+        identities.push(...ids)
+      })().finally(() => {
+        identityFlight = undefined
+      })
+      return identityFlight
+    }
 
     const transfer = async (job: Doc<'relay_jobs'>): Promise<void> => {
       const lease: Lease = { id: job._id, fence: job.fence }
@@ -253,11 +327,7 @@ export const run = internalAction({
       }
       const request = async (url: string, init: RequestInit = {}) => {
         await allowed()
-        return await fetch(url, {
-          ...init,
-          redirect: 'manual',
-          signal: AbortSignal.any([deadline, AbortSignal.timeout(25_000)]),
-        })
+        return await workerFetch(url, init)
       }
       const checkpoint = (release: boolean, completed: boolean) => {
         progress.peakRss = Math.max(progress.peakRss, process.memoryUsage().rss)
@@ -269,38 +339,10 @@ export const run = internalAction({
           throw new RelayFailure('Worker lease was superseded', true)
       }
       try {
-        tokenFlight ??= (async () => {
-          const response = await request('https://oauth2.googleapis.com/token', {
-            method: 'POST',
-            body: new URLSearchParams({
-              grant_type: 'refresh_token',
-              client_id: process.env.RELAY_DRIVE_CLIENT_ID ?? '',
-              client_secret: process.env.RELAY_DRIVE_CLIENT_SECRET ?? '',
-              refresh_token: process.env.RELAY_DRIVE_REFRESH_TOKEN ?? '',
-            }),
-          })
-          if (!response.ok) throw new RelayFailure('Backend Drive authorization failed', true)
-          return requiredString((await jsonObject(response)).access_token)
-        })().catch((error: Error) => {
-          tokenFlight = undefined
-          throw error
-        })
-        const token = await tokenFlight
-        const send = async (url: string, init: RequestInit = {}) => {
-          const headers = new Headers(init.headers)
-          headers.set('Authorization', `Bearer ${token}`)
-          await pause()
-          return await request(url, { ...init, headers })
-        }
-        const drive = async (url: string, init: RequestInit = {}) => {
-          for (let attempt = 0; ; attempt++) {
-            const response = await send(url, init)
-            if (!(await isThrottled(response))) return response
-            await response.body?.cancel()
-            backOff(response, attempt)
-            if (attempt >= THROTTLE_RETRIES) throw new RelayThrottled('Drive rate limit persisted')
-          }
-        }
+        await allowed()
+        const token = await fetchToken()
+        const send = (url: string, init: RequestInit = {}) => sendWith(request, token, url, init)
+        const drive = (url: string, init: RequestInit = {}) => driveWith(request, token, url, init)
         const filename = job.path.split('/').pop()!
         while (!progress.fileId) {
           const ready = identities.pop()
@@ -309,23 +351,8 @@ export const run = internalAction({
             await persist()
             break
           }
-          identityDemand++
-          identityFlight ??= (async () => {
-            await Promise.resolve()
-            const count = Math.min(identityDemand * ID_OVERASK, ID_BATCH_MAX)
-            identityDemand = 0
-            const response = await drive(
-              `${DRIVE}/generateIds?count=${count}&space=drive&type=files`,
-            )
-            if (!response.ok) throw new RelayFailure('Drive identity allocation failed')
-            const ids = (await jsonObject(response)).ids
-            if (!Array.isArray(ids) || ids.length < 1)
-              throw new RelayFailure('Invalid Drive identities')
-            identities.push(...ids)
-          })().finally(() => {
-            identityFlight = undefined
-          })
-          await identityFlight
+          await allowed()
+          await allocateIdentities(token)
         }
         const inspect = async () => {
           const response = await drive(
@@ -542,7 +569,12 @@ export const run = internalAction({
     let drained = false
     for (;;) {
       const free = slots - inflight.size
-      if (!drained && !outOfTime() && free > 0 && (inflight.size === 0 || free >= REFILL_SLOTS)) {
+      if (
+        !drained &&
+        !outOfTime() &&
+        free > 0 &&
+        (inflight.size === 0 || free >= Math.max(1, Math.min(REFILL_SLOTS, Math.ceil(slots / 4))))
+      ) {
         const { jobs, backlog } = await ctx.runMutation(claimBatch, {
           ...(hint ? { id: hint } : {}),
           limit: free,

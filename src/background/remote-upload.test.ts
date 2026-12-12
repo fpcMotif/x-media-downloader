@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Option, Schema } from 'effect'
 import { Settings, type JsonValue, type MediaItem } from '@/packages/schema'
@@ -310,6 +311,119 @@ describe('metadata-only queue acceptance', () => {
     const accepted = await remote.record(settings, [item, item2])
     expect(accepted).toEqual(['m1', 'm2'])
     expect(calls.filter((c) => c.body.includes('relay:submitBatch'))).toHaveLength(1)
+  })
+
+  it('chunks submitBatch requests to 200 items when recording 205 candidates', async () => {
+    const SubmitBatchCall = Schema.Struct({
+      path: Schema.String,
+      args: Schema.Struct({
+        items: Schema.Array(Schema.Struct({ mediaId: Schema.String })),
+      }),
+    })
+    const batchSizes: number[] = []
+    const store = memoryStore()
+    const candidates = Array.from({ length: 205 }, (_, index) => ({
+      ...item,
+      item: {
+        ...item.item,
+        id: `m${index}`,
+        url: `https://pbs.twimg.com/media/m${index}.jpg`,
+      },
+      filename: `twitter/m${index}.jpg`,
+    }))
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const parsed = Schema.decodeUnknownSync(SubmitBatchCall)(JSON.parse(bodyText(init)))
+        batchSizes.push(parsed.args.items.length)
+        if (parsed.args.items.length > 200) {
+          return Response.json({ status: 'error', errorMessage: 'Batch exceeds 200 items limit' })
+        }
+        return Response.json({
+          status: 'success',
+          value: parsed.args.items.map((entry) => ({
+            mediaId: entry.mediaId,
+            id: `job-${entry.mediaId}`,
+            created: true,
+          })),
+        })
+      },
+    })
+    const accepted = await remote.record(settings, candidates)
+    expect(batchSizes).toEqual([200, 5])
+    expect(accepted).toHaveLength(205)
+    expect(accepted).toEqual(candidates.map((candidate) => candidate.item.id))
+    expect((await remote.summary()).pending).toBe(205)
+  })
+
+  it('recovers 200 uncertain submissions in one round trip when all are new', async () => {
+    const store = memoryStore()
+    const rows = Array.from({ length: 200 }, (_, index) => ({
+      mediaId: `m${index}`,
+      deviceId: 'device',
+      deploymentUrl: settings.convexUrl,
+      sourceUrl: media.url,
+      path: 'twitter/image.jpg',
+      contentType: 'image/jpeg',
+      estimatedBytes: 4,
+      accepted: false,
+    }))
+    await store.set(rows)
+    const calls: string[] = []
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const body = bodyText(init)
+        calls.push(body)
+        await delay(5)
+        if (body.includes('relay:submitBatch'))
+          return Response.json({
+            status: 'success',
+            value: rows.map(({ mediaId }) => ({ mediaId, id: mediaId, created: true })),
+          })
+        return Response.json({ status: 'success', value: { id: 'job', created: true } })
+      },
+    })
+    await remote.retry()
+    expect(calls).toHaveLength(1)
+    expect(await store.get()).toEqual(rows.map((row) => Object.assign({}, row, { accepted: true })))
+  })
+
+  it('retries existing failures in bounded batches on their original deployment', async () => {
+    const store = memoryStore()
+    const rows = Array.from({ length: 202 }, (_, index) => ({
+      mediaId: `m${index}`,
+      deviceId: 'device',
+      deploymentUrl: 'https://old.convex.cloud',
+      syncSecret: 'old-secret',
+      sourceUrl: media.url,
+      path: 'twitter/image.jpg',
+      contentType: 'image/jpeg',
+      accepted: true,
+      historyOutcome: 'failed',
+    }))
+    await store.set(rows)
+    const sizes: number[] = []
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (url, init) => {
+        const body = bodyText(init)
+        expect(urlString(url)).toMatch(/^https:\/\/old\.convex\.cloud\//)
+        expect(body).toContain('old-secret')
+        expect(body).toContain('relay:retryBatch')
+        const { args } = Schema.decodeUnknownSync(StatusCall)(JSON.parse(body))
+        sizes.push(args.mediaIds.length)
+        return Response.json({ status: 'success', value: args.mediaIds.length })
+      },
+    })
+    await remote.retry()
+    expect(sizes).toEqual([200, 2])
   })
 
   it('reconcile continues past a failing deployment', async () => {
