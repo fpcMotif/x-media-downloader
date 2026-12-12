@@ -4,7 +4,7 @@
 
 Browser cloud uploads consume local bandwidth and stop when the browser closes.
 The implemented default-off experiment submits metadata and runs bounded Drive transfers through the user's Convex deployment.
-Live feasibility remains unverified because the identified deployment lacks the required Drive configuration.
+A live run on 2026-12-12 relayed 40 small images into Drive; larger files, integrity, and cost remain unmeasured.
 
 ## Live boundary
 
@@ -33,6 +33,30 @@ Deployment approval and explicit provisioning are prerequisites for the live exp
 | Actual retries | Not measured |
 | Convex usage and billing | Not measured |
 | Peak Node memory | Not measured live |
+
+The boundary above records the first implementation run.
+By 2026-12-12 the deployment carried all five `RELAY_*` variables and had relayed jobs from a real device.
+
+## Live throughput, 2026-12-12
+
+The owner approved a before-and-after run on `dev:content-mongoose-243`, writing into the relay's current Drive folder.
+Each run sized and relayed 20 public `pbs.twimg.com` images (5 to 19 kB, 219,950 bytes in total) under the device id `relay-bench`.
+The first run used the deployed single-lease relay; the second ran after deploying the per-job-lease relay.
+
+| Measure | Single global lease | Per-job leases |
+| --- | --- | --- |
+| Size probe, 20 sources | 3.1 s (8 parallel `probe` calls) | 0.9 s (one `probeBatch` call) |
+| Submission to last confirmed status | 42.3 s | 3.0 s |
+| Total | 45.4 s | 3.9 s |
+| Completed / failed / retries | 20 / 0 / 0 | 20 / 0 / 0 |
+| Distinct Drive file ids | 20 | 20 |
+
+The live speedup at 20 files is 11.6 times, against about 117 times in the 200-file simulation.
+Twenty files fill only 20 of the 64 transfer slots, so the run measures one parallel wave plus fixed start-up cost.
+The serial relay took 2.1 seconds per file, so its time grows with the sweep; a larger live sweep is needed to show how far the gap widens.
+Status polling every 200 ms bounds the timing resolution.
+Completion was read from authenticated status, where each job's confirmed offset equals its total; Drive files were not re-downloaded or hashed.
+Convex usage, billing, and Drive quota behavior at 64 parallel transfers were not measured.
 
 ## Local evidence
 
