@@ -364,27 +364,31 @@ export function makeRemoteUpload(deps: {
         ),
       )
       const failures: Array<string> = []
-      const reconcileBatch = async (index: number): Promise<void> => {
-        const batch = batches[index]
-        const first = batch?.[0]
-        if (!batch || !first) return
-        try {
-          const statuses = Schema.decodeUnknownSync(Status)(
-            await call(
-              settings,
-              'query',
-              'relay:status',
-              { deviceId: first.deviceId, mediaIds: batch.map((row) => row.mediaId) },
-              first,
-            ),
-          )
-          await applyStatuses(batch, statuses)
-        } catch (error) {
-          failures.push(errorReason(error instanceof Error ? error : String(error)))
-        }
-        await reconcileBatch(index + 1)
-      }
-      await reconcileBatch(0)
+      const answered = await Promise.all(
+        batches.map(async (batch) => {
+          const first = batch[0]
+          if (!first) return { batch, statuses: [] }
+          try {
+            const statuses = Schema.decodeUnknownSync(Status)(
+              await call(
+                settings,
+                'query',
+                'relay:status',
+                { deviceId: first.deviceId, mediaIds: batch.map((row) => row.mediaId) },
+                first,
+              ),
+            )
+            return { batch, statuses }
+          } catch (error) {
+            failures.push(errorReason(error instanceof Error ? error : String(error)))
+            return { batch: [], statuses: [] }
+          }
+        }),
+      )
+      await applyStatuses(
+        answered.flatMap((entry) => entry.batch),
+        answered.flatMap((entry) => entry.statuses),
+      )
       if (failures.length > 0)
         throw new Error(
           `Relay reconcile failed for ${failures.length} of ${batches.length} batches: ${failures[0]}`,
@@ -403,20 +407,25 @@ export function makeRemoteUpload(deps: {
     queue.run(async () => {
       const settings = await deps.getSettings()
       const rows = (await read()).filter((row) => !row.accepted || row.historyOutcome === 'failed')
-      const retryNext = async (index: number): Promise<void> => {
-        const row = rows[index]
+      const unaccepted = rows.filter((row) => !row.accepted)
+      const submitNext = async (index: number): Promise<void> => {
+        const row = unaccepted[index]
         if (!row) return
-        if (!row.accepted) await submit(settings, row)
-        await call(
-          settings,
-          'mutation',
-          'relay:retry',
-          { deviceId: row.deviceId, mediaId: row.mediaId },
-          row,
-        )
-        await retryNext(index + 1)
+        await submit(settings, row)
+        await submitNext(index + 1)
       }
-      await retryNext(0)
+      await submitNext(0)
+      await Promise.all(
+        rows.map((row) =>
+          call(
+            settings,
+            'mutation',
+            'relay:retry',
+            { deviceId: row.deviceId, mediaId: row.mediaId },
+            row,
+          ),
+        ),
+      )
     })
   const summary = async (): Promise<UploadSummary> => {
     const rows = await read()

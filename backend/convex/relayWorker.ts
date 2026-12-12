@@ -62,7 +62,7 @@ const THROTTLE_BASE_MS = 500
 const THROTTLE_MAX_MS = 30_000
 const THROTTLE_JITTER_MS = 250
 const MAX_PROBE_URLS = 200
-const PROBE_LANES = 16
+const PROBE_LANES = 100
 const isValidValidator = (val: string): boolean => STRONG_ETAG.test(val) || HTTP_DATE.test(val)
 
 class RelayStopped extends Error {}

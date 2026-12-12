@@ -366,7 +366,7 @@ describe('metadata-only queue acceptance', () => {
     expect(batches[1]).toHaveLength(50)
   })
 
-  it('reconcile writes the store once per batch', async () => {
+  it('reconcile writes the store once for all batches', async () => {
     const baseStore = memoryStore()
     let sets = 0
     const store: DurableStore = {
@@ -383,7 +383,7 @@ describe('metadata-only queue acceptance', () => {
     await remote.record(settings, candidates)
     sets = 0
     await remote.reconcile()
-    expect(sets).toBe(2)
+    expect(sets).toBe(1)
     expect((await remote.summary()).succeeded).toBe(150)
   })
 
