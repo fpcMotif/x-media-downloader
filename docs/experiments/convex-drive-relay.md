@@ -40,7 +40,8 @@ Convex tests exercise authenticated submission through persisted public status a
 They verify stable identity after an ambiguous final response and recovery from a partially received 8 MiB chunk.
 The recovered bytes match the fixture; no second Drive file identity is allocated.
 
-Other tests cover duplicate and conflicting submissions, missing configuration, global fencing, lease expiry, and retry exhaustion.
+Other tests cover duplicate and conflicting submissions, missing configuration, per-job fencing, the active-lease cap, lease expiry, and retry exhaustion.
+They cover Drive rate limits on session creation and on a chunk upload, and batched size probes.
 They cover provider pause, master disable, disconnect, oversized headers, oversized streams, expired sources, and unsafe redirects.
 A regression test refuses partial recovery of a small source when its original strong validator is absent.
 Extension tests cover metadata-only queue submission, absent disk requests, browser-upload exclusion, retained ownership, and offline history reconciliation.
@@ -83,9 +84,17 @@ Do not record private session URLs, OAuth values, shared secrets, or credential-
 
 ## Limits and interpretation
 
-The chunk target is 8 MiB, with one globally leased worker.
+The chunk target is 8 MiB.
+Each job holds its own fenced lease; at most 64 are live at once, with up to 32 transfers per action.
 Each action has a 120-second local deadline, below the documented ten-minute Convex action limit.
 The eleven-minute fencing lease prevents replacement execution before that platform deadline expires.
+
+A simulated 200-image sweep, at 100 ms per outbound request, ran from size probe to confirmed status in 1.2 seconds.
+The earlier single global lease needed 142.7 seconds for the same sweep, about 117 times longer.
+Each file took 3.02 outbound transfer requests against 7, and every file completed exactly once.
+`backend/convex/relay-throughput.test.ts` reproduces the figure; it is a simulation, not a provider measurement.
+Real throughput is bounded by Drive's per-user request quota, which the simulation does not model.
+The worker backs off and halves its concurrency on a Drive rate-limit reply, so quota pressure slows transfers and does not fail them.
 The default 512 MiB byte cap, one-hour job lifetime, and three-failure limit are configuration, not proven throughput limits.
 Remote admission requires a positive backend HEAD size; unavailable sizes fail before acceptance.
 The accepted size caps the job's source bytes, preventing an underestimated source from exceeding its daily reservation.
@@ -99,7 +108,8 @@ A peak RSS sample is not a continuous peak-memory trace.
 Dashboard invocation and bandwidth measurements must therefore accompany application counters.
 
 A 512 MiB file needs at least 64 chunks: this is an estimate, excluding partial retries and metadata requests.
-Each chunk incurs an action, authorization checks, and transactional checkpoints.
+Each chunk incurs authorization checks and a transactional checkpoint, batched with those of other transfers in the same action.
+One action carries as many chunks as fit in its 90-second claim window.
 Do not infer actual billing from file size alone.
 
 Current platform references were fetched during implementation:
