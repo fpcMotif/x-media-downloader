@@ -5,7 +5,7 @@ import { makeFunctionReference } from 'convex/server'
 import { action, internalAction } from './_generated/server'
 import { assertSecret } from './auth'
 import { setupReason } from './relayModel'
-import { coalesce } from './relayBatching'
+import { coalesce, retrying } from './relayBatching'
 import { sourceSize } from './relayProbe'
 import type { Doc, Id } from './_generated/dataModel'
 import { CHUNK_BYTES, WORKER_SLOTS, relayProgress } from './relayModel'
@@ -30,6 +30,7 @@ interface Checkpoint extends Lease {
   completed: boolean
   error?: string
   permanent?: boolean
+  delayMs?: number
 }
 const claimBatch = makeFunctionReference<
   'mutation',
@@ -63,9 +64,14 @@ const THROTTLE_RETRIES = 4
 const THROTTLE_BASE_MS = 500
 const THROTTLE_MAX_MS = 30_000
 const THROTTLE_JITTER_MS = 250
+const THROTTLE_REQUEUE_MS = 15_000
+const SAVE_ATTEMPTS = 4
+const SAVE_RETRY_MS = 200
 const isValidValidator = (val: string): boolean => STRONG_ETAG.test(val) || HTTP_DATE.test(val)
 
 class RelayStopped extends Error {}
+
+class RelayThrottled extends Error {}
 
 class RelayFailure extends Error {
   constructor(
@@ -200,7 +206,7 @@ export const run = internalAction({
       ctx.runQuery(authorizedBatch, { leases }),
     )
     const save = coalesce<Checkpoint, boolean>((entries) =>
-      ctx.runMutation(checkpointBatch, { entries }),
+      retrying(() => ctx.runMutation(checkpointBatch, { entries }), SAVE_ATTEMPTS, SAVE_RETRY_MS),
     )
     const buffers = byteBudget(BUFFER_BUDGET_BYTES)
     const identities: string[] = []
@@ -289,9 +295,10 @@ export const run = internalAction({
         const drive = async (url: string, init: RequestInit = {}) => {
           for (let attempt = 0; ; attempt++) {
             const response = await send(url, init)
-            if (attempt >= THROTTLE_RETRIES || !(await isThrottled(response))) return response
+            if (!(await isThrottled(response))) return response
             await response.body?.cancel()
             backOff(response, attempt)
+            if (attempt >= THROTTLE_RETRIES) throw new RelayThrottled('Drive rate limit persisted')
           }
         }
         const filename = job.path.split('/').pop()!
@@ -354,7 +361,7 @@ export const run = internalAction({
           } else if (response.status === 308) {
             progress.offset = confirmed(response, progress.total ?? job.maxBytes)
             await persist()
-          } else throw new RelayFailure('Drive resume probe failed')
+          } else throw new RelayFailure(`Drive resume probe failed with status ${response.status}`)
           return false
         }
         const openSession = async (): Promise<string | null> => {
@@ -468,8 +475,9 @@ export const run = internalAction({
           }
           if (await isThrottled(uploaded)) {
             await uploaded.body?.cancel()
-            if (throttles >= THROTTLE_RETRIES) throw new RelayFailure('Drive rate limit persisted')
-            backOff(uploaded, throttles++)
+            backOff(uploaded, throttles)
+            if (throttles++ >= THROTTLE_RETRIES)
+              throw new RelayThrottled('Drive rate limit persisted')
             return await resume('Drive completion awaits reconciliation')
           }
           if (uploaded.status !== 308)
@@ -504,7 +512,12 @@ export const run = internalAction({
           }
         }
       } catch (error) {
-        if (
+        if (error instanceof RelayThrottled) {
+          await save({
+            ...checkpoint(true, false),
+            delayMs: Math.round(THROTTLE_REQUEUE_MS * (1 + Math.random())),
+          })
+        } else if (
           error instanceof RelayStopped ||
           (deadline.aborted && !(error instanceof RelayFailure))
         ) {

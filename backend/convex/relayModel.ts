@@ -1,10 +1,11 @@
 import { v } from 'convex/values'
 
 export const CHUNK_BYTES = 8 * 1024 * 1024
-export const LEASE_MS = 11 * 60 * 1000
+export const LEASE_MS = 3 * 60 * 1000
 export const WORKER_SLOTS = 32
 export const MAX_ACTIVE = 256
 export const DISABLED_POLL_MS = 60_000
+export const BENCH_DEVICE = 'relay-bench'
 export const relayState = v.union(
   v.literal('queued'),
   v.literal('uploading'),

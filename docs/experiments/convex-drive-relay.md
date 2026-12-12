@@ -75,8 +75,22 @@ It was not kept.
 A 200-file sweep completed in 9.0 seconds, no faster than the Node workers, so Node start-up is not what bounds the transfer phase.
 A 400-file sweep completed 357 files within 10 seconds and left 43 leased with an open Drive session and no recorded error; the cause was not found because the deployment logs for that window could not be retrieved.
 After the trial was reverted and the Node relay redeployed, lease expiry reclaimed all 43 after 11 minutes, and the sweep ended with 400 completed jobs, no failures, and 400 distinct Drive file ids.
-That is the only live observation of lease recovery, and it shows a stranded transfer waits the full 11-minute lease before it is retried.
-The Node relay at the 256 cap has not been run above 200 files, so whether it strands transfers at that scale is unknown.
+That is the only live observation of lease recovery, and it shows a stranded transfer waited the full lease, then 11 minutes, before it was retried.
+The single-lease relay was later redeployed and measured at 200 files: 361.5 seconds in total, 8.7 seconds to size the sources and 352.8 seconds to transfer, with 200 completed jobs and no retries.
+That is 1.81 seconds per file, so the 454-second extrapolation above was too high.
+Against the measured baseline the 200-file speedup is about 18 times at the 64 cap and about 44 times at the 256 cap, not 23 and 56.
+
+A 1,000-file sweep on the Node relay at the 256 cap took 77 seconds and did not complete: 912 jobs completed, the last after 44 seconds, and 88 failed permanently with `Drive resume probe failed`.
+About 590 files completed in the first 17 seconds, roughly 35 files per second, before a 10-second gap consistent with Drive rate limiting; the failed jobs' response status was not recorded.
+The failures follow from charging a rate limit that outlasted the in-action retries against each job's three attempts.
+The relay now requeues such a job with a 15 to 30 second delay and no failure count, retries a failed checkpoint save up to four times, reports the resume probe's status, and holds a lease for 3 minutes instead of 11.
+These changes pass the backend tests but have not been exercised live under a rate limit, so completeness above about 600 files in one burst is unproven.
+Sustained throughput is bounded by Drive's per-user rate limit, not by the relay's parallelism.
+
+All benchmark jobs ran under the device id `relay-bench`.
+`relayBench:clean` moved their 2,152 Drive files to the trash and removed their job rows; the 88 failed jobs had no Drive file.
+`bun run bench:relay 50`, run from `backend/`, repeats the measurement with a live progress line, compares against 1.81 seconds per file, and trashes its own files unless `--keep` is passed.
+A 20-file run of that command took 5.9 seconds, against 3.9 seconds in the first 20-file run, so single runs vary by seconds.
 In both 200-file runs the first file completed about 2.5 seconds after submission, which bounds what a single wave can gain.
 Status polling every 200 ms bounds the timing resolution.
 Completion was read from authenticated status, where each job's confirmed offset equals its total; Drive files were not re-downloaded or hashed.

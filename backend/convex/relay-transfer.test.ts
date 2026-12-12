@@ -344,6 +344,48 @@ async function finish(running: Promise<null>): Promise<void> {
   await done
 }
 
+it('requeues with a delay and no failure when a Drive rate limit outlasts the in-action retries', async () => {
+  const t = convexTest(schema, modules)
+  const source = new Uint8Array([2, 4, 6, 8])
+  const jobs = makeFunctionReference<'mutation', { limit: number }, { jobs: { _id: string }[] }>(
+    'relay:claimBatch',
+  )
+  let limiting = true
+  let throttled = 0
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (url.includes('oauth2.googleapis.com')) return Response.json({ access_token: 'access' })
+    if (url.includes('generateIds')) return Response.json({ ids: ['stable-file'] })
+    if (url.includes('/drive/v3/files/stable-file')) return new Response(null, { status: 404 })
+    if (url.includes('pbs.twimg.com'))
+      return new Response(source, { headers: { 'Content-Length': '4', ETag: '"v1"' } })
+    if (init.method === 'POST') {
+      if (limiting) {
+        throttled++
+        return new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+      }
+      return new Response(null, {
+        headers: { Location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=private' },
+      })
+    }
+    if (init.body instanceof Uint8Array) return Response.json({ id: 'stable-file', size: '4' })
+    throw new Error('Unexpected HTTP request')
+  })
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const { id } = await t.mutation(submit, input)
+  await finish(t.action(run, { id }))
+  expect(throttled).toBe(5)
+  expect(await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })).toEqual([
+    expect.objectContaining({ status: 'queued', failures: 0 }),
+  ])
+  expect((await t.mutation(jobs, { limit: 1 })).jobs).toHaveLength(0)
+  limiting = false
+  vi.setSystemTime(Date.now() + 31_000)
+  await finish(t.action(run, { id }))
+  expect(await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })).toEqual([
+    expect.objectContaining({ status: 'completed', failures: 0, offset: 4, total: 4 }),
+  ])
+})
+
 it.each(['session', 'chunk'])(
   'waits out a Drive rate limit on the %s request without spending a retry',
   async (limited) => {

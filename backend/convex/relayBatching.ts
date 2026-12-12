@@ -1,5 +1,20 @@
 const MAX_FLIGHTS = 4
 
+export async function retrying<Out>(
+  run: () => Promise<Out>,
+  attempts: number,
+  baseMs: number,
+): Promise<Out> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run()
+    } catch (error) {
+      if (attempt >= attempts) throw error instanceof Error ? error : new Error(String(error))
+      await new Promise((resolve) => setTimeout(resolve, baseMs * 2 ** (attempt - 1)))
+    }
+  }
+}
+
 export function coalesce<In, Out>(
   flush: (inputs: In[]) => Promise<Out[]>,
 ): (input: In) => Promise<Out> {

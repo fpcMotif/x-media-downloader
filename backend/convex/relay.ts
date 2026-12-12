@@ -29,6 +29,7 @@ import {
 } from '../../src/packages/kernel/source-policy'
 
 const MAX_BATCH_ITEMS = 200
+const MAX_REQUEUE_DELAY_MS = 5 * 60 * 1000
 const worker = makeFunctionReference<'action', { id?: Id<'relay_jobs'> }, null>('relayWorker:run')
 const wakeRef = makeFunctionReference<'mutation', { id: Id<'relay_jobs'> }, null>('relay:wake')
 const kickRef = makeFunctionReference<'mutation', Record<string, never>, null>('relay:kick')
@@ -556,6 +557,7 @@ const checkpointEntry = {
   completed: v.boolean(),
   error: v.optional(v.string()),
   permanent: v.optional(v.boolean()),
+  delayMs: v.optional(v.number()),
 }
 const checkpointValidator = v.object(checkpointEntry)
 
@@ -573,7 +575,8 @@ async function applyCheckpoint(
   if (args.completed) status = 'completed'
   else if (failed) status = 'failed'
   else if (args.release) status = 'queued'
-  const nextAt = now + (args.error ? 2 ** failures * 1000 : 0)
+  const wait = Math.min(Math.max(args.delayMs ?? 0, 0), MAX_REQUEUE_DELAY_MS)
+  const nextAt = now + (args.error ? 2 ** failures * 1000 : wait)
   await ctx.db.patch(job._id, {
     ...args.progress,
     status,
