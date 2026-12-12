@@ -12,7 +12,7 @@ const probeBatch = makeFunctionReference<
   'action',
   { secret: string; sourceUrls: string[] },
   (number | null)[]
->('relayWorker:probeBatch')
+>('relayProbe:batch')
 const FORMER_PROBE_CONCURRENCY = 8
 const secret = 'throughput-secret'
 const JOBS = 200

@@ -448,7 +448,7 @@ describe('batched remote size probe', () => {
         if (!batchSupported)
           return Response.json({
             status: 'error',
-            errorMessage: "Could not find public function for 'relayWorker:probeBatch'",
+            errorMessage: "Could not find public function for 'relayProbe:batch'",
           })
         return Response.json({
           status: 'success',
@@ -465,7 +465,7 @@ describe('batched remote size probe', () => {
     expect(sizes).toHaveLength(250)
     expect(sizes[3]).toEqual(Option.none())
     expect(sizes.filter((size) => Option.contains(size, 5))).toHaveLength(249)
-    expect(paths).toEqual(['relayWorker:probeBatch', 'relayWorker:probeBatch'])
+    expect(paths).toEqual(['relayProbe:batch', 'relayProbe:batch'])
   })
 
   it('falls back to per-source probes on a deployment without the batch action', async () => {

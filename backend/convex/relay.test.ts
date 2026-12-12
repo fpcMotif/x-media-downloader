@@ -2,6 +2,7 @@ import { convexTest } from 'convex-test'
 import { makeFunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import schema from './schema'
+import { MAX_ACTIVE, WORKER_SLOTS } from './relayModel'
 import type { Doc, Id } from './_generated/dataModel'
 
 const claim = makeFunctionReference<'mutation', { id: Id<'relay_jobs'> }, Doc<'relay_jobs'> | null>(
@@ -98,17 +99,23 @@ it('claims batches up to the active cap and reports the backlog it left queued',
   >('relay:claimBatch')
   await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
   const { secret: _s, ...base } = input
-  const items = Array.from({ length: 70 }, (_, index) => ({ ...base, mediaId: `cap-${index}` }))
-  await t.mutation(submitBatch, { secret, items })
-  const first = await t.mutation(claimBatch, { limit: 32 })
-  const second = await t.mutation(claimBatch, { limit: 32 })
-  const third = await t.mutation(claimBatch, { limit: 32 })
-  expect([first.jobs.length, second.jobs.length, third.jobs.length]).toEqual([32, 32, 0])
-  expect([first.backlog, second.backlog, third.backlog]).toEqual([true, true, true])
-  const claimed = [...first.jobs, ...second.jobs].map((job) => job._id)
-  expect(new Set(claimed).size).toBe(64)
-  await expect(t.mutation(claimBatch, { limit: 33 })).rejects.toThrow(/limit/)
-  const done = first.jobs[0]!
+  const items = Array.from({ length: MAX_ACTIVE + 6 }, (_, index) => ({
+    ...base,
+    mediaId: `cap-${index}`,
+  }))
+  await t.mutation(submitBatch, { secret, items: items.slice(0, 200) })
+  await t.mutation(submitBatch, { secret, items: items.slice(200) })
+  const rounds: { jobs: Doc<'relay_jobs'>[]; backlog: boolean }[] = []
+  for (let round = 0; round <= MAX_ACTIVE / WORKER_SLOTS; round++)
+    rounds.push(await t.mutation(claimBatch, { limit: WORKER_SLOTS }))
+  const full = rounds.slice(0, -1)
+  expect(full.every((round) => round.jobs.length === WORKER_SLOTS)).toBe(true)
+  expect(rounds.at(-1)?.jobs).toHaveLength(0)
+  expect(rounds.every((round) => round.backlog)).toBe(true)
+  const claimed = full.flatMap((round) => round.jobs.map((job) => job._id))
+  expect(new Set(claimed).size).toBe(MAX_ACTIVE)
+  await expect(t.mutation(claimBatch, { limit: WORKER_SLOTS + 1 })).rejects.toThrow(/limit/)
+  const done = full[0]!.jobs[0]!
   expect(
     await t.mutation(checkpoint, {
       id: done._id,

@@ -5,6 +5,8 @@ import { makeFunctionReference } from 'convex/server'
 import { action, internalAction } from './_generated/server'
 import { assertSecret } from './auth'
 import { setupReason } from './relayModel'
+import { coalesce } from './relayBatching'
+import { sourceSize } from './relayProbe'
 import type { Doc, Id } from './_generated/dataModel'
 import { CHUNK_BYTES, WORKER_SLOTS, relayProgress } from './relayModel'
 import {
@@ -61,13 +63,9 @@ const THROTTLE_RETRIES = 4
 const THROTTLE_BASE_MS = 500
 const THROTTLE_MAX_MS = 30_000
 const THROTTLE_JITTER_MS = 250
-const MAX_PROBE_URLS = 200
-const PROBE_LANES = 100
-const PROBE_ATTEMPTS = 2
 const isValidValidator = (val: string): boolean => STRONG_ETAG.test(val) || HTTP_DATE.test(val)
 
 class RelayStopped extends Error {}
-class AdmissionClosed extends Error {}
 
 class RelayFailure extends Error {
   constructor(
@@ -158,40 +156,6 @@ async function isThrottled(response: Response): Promise<boolean> {
 }
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-function coalesce<In, Out>(
-  flush: (inputs: In[]) => Promise<Out[]>,
-): (input: In) => Promise<Out> {
-  interface Waiter {
-    input: In
-    resolve: (output: Out) => void
-    reject: (error: Error) => void
-  }
-  let pending: Waiter[] = []
-  let running = false
-  const drain = async (): Promise<void> => {
-    running = true
-    await Promise.resolve()
-    while (pending.length > 0) {
-      const batch = pending
-      pending = []
-      try {
-        const outputs = await flush(batch.map((waiter) => waiter.input))
-        if (outputs.length !== batch.length) throw new Error('Coalesced reply length mismatch')
-        batch.forEach((waiter, index) => waiter.resolve(outputs[index]!))
-      } catch (error) {
-        const failure = error instanceof Error ? error : new Error(String(error))
-        for (const waiter of batch) waiter.reject(failure)
-      }
-    }
-    running = false
-  }
-  return (input) =>
-    new Promise((resolve, reject) => {
-      pending.push({ input, resolve, reject })
-      if (!running) void drain()
-    })
-}
-
 function byteBudget(total: number) {
   let free = total
   const waiters: { bytes: number; resolve: () => void }[] = []
@@ -214,25 +178,6 @@ function byteBudget(total: number) {
   }
 }
 
-async function sourceSize(
-  sourceUrl: string,
-  admitted: () => Promise<boolean>,
-): Promise<number | null> {
-  const response = await fetchSource(
-    sourceUrl,
-    { method: 'HEAD', signal: AbortSignal.timeout(25_000) },
-    async (url, init) => {
-      if (!(await admitted()))
-        throw new AdmissionClosed('Relay admission is disabled, paused, or disconnected')
-      return await fetch(url, init)
-    },
-    (url) => validateSourceUrl(url, hosts),
-  )
-  const length = Number(response.headers.get('content-length'))
-  await response.body?.cancel()
-  return response.ok && Number.isSafeInteger(length) && length > 0 ? length : null
-}
-
 export const probe = action({
   args: { secret: v.string(), sourceUrl: v.string() },
   returns: v.union(v.number(), v.null()),
@@ -241,37 +186,6 @@ export const probe = action({
     const reason = setupReason()
     if (reason) throw new Error(reason)
     return await sourceSize(sourceUrl, () => ctx.runQuery(admissionAllowed, {}))
-  },
-})
-
-export const probeBatch = action({
-  args: { secret: v.string(), sourceUrls: v.array(v.string()) },
-  returns: v.array(v.union(v.number(), v.null())),
-  handler: async (ctx, { secret, sourceUrls }) => {
-    assertSecret(secret)
-    const reason = setupReason()
-    if (reason) throw new Error(reason)
-    if (sourceUrls.length > MAX_PROBE_URLS) throw new Error('At most 200 probe requests')
-    const admitted = coalesce<null, boolean>(async (waiters) => {
-      const open = await ctx.runQuery(admissionAllowed, {})
-      return waiters.map(() => open)
-    })
-    const sizes: (number | null)[] = sourceUrls.map(() => null)
-    let cursor = 0
-    const lane = async (): Promise<void> => {
-      for (let index = cursor++; index < sourceUrls.length; index = cursor++) {
-        for (let attempt = 0; attempt < PROBE_ATTEMPTS && sizes[index] === null; attempt++) {
-          try {
-            sizes[index] = await sourceSize(sourceUrls[index]!, () => admitted(null))
-          } catch (error) {
-            if (error instanceof AdmissionClosed) throw error
-            if (error instanceof UnsafeSourceUrlError) break
-          }
-        }
-      }
-    }
-    await Promise.all(Array.from({ length: Math.min(PROBE_LANES, sourceUrls.length) }, lane))
-    return sizes
   },
 })
 
@@ -329,8 +243,7 @@ export const run = internalAction({
         if (Date.now() - job.acceptedAt >= job.maxElapsedMs)
           throw new RelayFailure('Elapsed-time limit reached', true)
         if (deadline.aborted) throw new RelayStopped('Relay stopped at the action deadline')
-        if (!(await authorize(lease)))
-          throw new RelayStopped('Relay stopped at request boundary')
+        if (!(await authorize(lease))) throw new RelayStopped('Relay stopped at request boundary')
       }
       const request = async (url: string, init: RequestInit = {}) => {
         await allowed()
@@ -399,7 +312,8 @@ export const run = internalAction({
             )
             if (!response.ok) throw new RelayFailure('Drive identity allocation failed')
             const ids = (await jsonObject(response)).ids
-            if (!Array.isArray(ids) || ids.length < 1) throw new RelayFailure('Invalid Drive identities')
+            if (!Array.isArray(ids) || ids.length < 1)
+              throw new RelayFailure('Invalid Drive identities')
             identities.push(...ids)
           })().finally(() => {
             identityFlight = undefined
@@ -590,12 +504,20 @@ export const run = internalAction({
           }
         }
       } catch (error) {
-        if (error instanceof RelayStopped || (deadline.aborted && !(error instanceof RelayFailure))) {
+        if (
+          error instanceof RelayStopped ||
+          (deadline.aborted && !(error instanceof RelayFailure))
+        ) {
           await save(checkpoint(true, false))
         } else {
-          let safe = new RelayFailure('Transfer interrupted; retrying from confirmed Drive progress')
+          let safe = new RelayFailure(
+            'Transfer interrupted; retrying from confirmed Drive progress',
+          )
           if (error instanceof RelayFailure) safe = error
-          else if (error instanceof UnsafeSourceUrlError || error instanceof SourceRedirectLimitError)
+          else if (
+            error instanceof UnsafeSourceUrlError ||
+            error instanceof SourceRedirectLimitError
+          )
             safe = new RelayFailure('Unsafe source redirect refused', true)
           await save({ ...checkpoint(true, false), error: safe.message, permanent: safe.permanent })
         }

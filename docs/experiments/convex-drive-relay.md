@@ -62,10 +62,16 @@ That puts the live speedup near 23 times overall and 33 times for the transfer p
 The live figure falls short of the simulation because a transfer in a full parallel wave took about 4 seconds, against 2.1 seconds when it ran alone.
 Sizing 200 sources took 3 to 5 seconds in repeat runs whether sent as one `probeBatch` call or split across twenty, so the limit sits beyond the action's own fan-out.
 One of 1,200 repeat probes returned no size; `probeBatch` now tries a source twice before reporting it unknown.
-Whether more than 64 parallel transfers would help, or trip Drive's request quota, was not tested.
+A follow-up change raised the live-lease cap from 64 to 256 and moved the batched probe to `relayProbe:batch`, outside the Node runtime.
+Sizing 200 sources then took 0.7 to 0.8 seconds in three repeat runs.
+A second 200-file sweep took 8.2 seconds: 0.7 seconds to size the sources and 7.5 seconds from submission to the last confirmed status.
+All 200 jobs completed with no failures or retries, under 200 distinct Drive file ids, and no Drive rate limit surfaced as a job retry.
+Against the extrapolated 454 seconds this is about 56 times, still below the simulated figure.
+The 7.5-second transfer phase includes 1.2 seconds for the submission call itself.
+Each cap was measured once, with 5 to 19 kB images; larger files and sweeps above 200 files were not tested.
 Status polling every 200 ms bounds the timing resolution.
 Completion was read from authenticated status, where each job's confirmed offset equals its total; Drive files were not re-downloaded or hashed.
-Convex usage, billing, and Drive quota behavior at 64 parallel transfers were not measured.
+Convex usage, billing, and Drive quota limits under sustained parallel transfers were not measured.
 
 ## Local evidence
 
@@ -118,7 +124,7 @@ Do not record private session URLs, OAuth values, shared secrets, or credential-
 ## Limits and interpretation
 
 The chunk target is 8 MiB.
-Each job holds its own fenced lease; at most 64 are live at once, with up to 32 transfers per action.
+Each job holds its own fenced lease; at most 256 are live at once, with up to 32 transfers per action.
 Each action has a 120-second local deadline, below the documented ten-minute Convex action limit.
 The eleven-minute fencing lease prevents replacement execution before that platform deadline expires.
 

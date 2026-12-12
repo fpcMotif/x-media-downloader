@@ -75,7 +75,7 @@ Authenticated public status excludes sessions and credentials.
 ## Transfer constraints
 
 Each job holds its own fenced lease, so transfers run in parallel.
-At most 64 leases are live at once, and one Node action runs up to 32 transfers.
+At most 256 leases are live at once, and one Node action runs up to 32 transfers.
 A worker action claims a batch of due jobs, refills its free slots as transfers finish, and stops claiming after 90 seconds.
 It shares one Drive access token and one batch of pre-generated file identities across its transfers.
 Authorization checks and checkpoints from concurrent transfers are coalesced into batch calls.
@@ -92,7 +92,7 @@ A Drive rate-limit reply (429, 503, or a rate-limit 403) is not a job failure.
 The worker honors `Retry-After`, halves its transfer slots, and retries idempotent requests up to four times.
 A rate-limited chunk upload re-reads Drive's confirmed offset before it sends more bytes.
 
-The extension sizes a whole sweep through one `probeBatch` action call per 200 sources.
+The extension sizes a whole sweep through one `relayProbe:batch` action call per 200 sources.
 It falls back to one probe call per source on a deployment that lacks that action.
 
 Drive file and folder identities are allocated and persisted before creation.

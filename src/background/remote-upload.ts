@@ -509,7 +509,7 @@ export function makeRemoteUpload(deps: {
       const sizes = await Promise.all(
         pages.map(async (sourceUrls) => {
           const page = Schema.decodeUnknownSync(ProbedSizes)(
-            await call(settings, 'action', 'relayWorker:probeBatch', { sourceUrls }),
+            await call(settings, 'action', 'relayProbe:batch', { sourceUrls }),
           )
           if (page.length !== sourceUrls.length) throw new Error('Relay probe reply was incomplete')
           return page
@@ -517,7 +517,7 @@ export function makeRemoteUpload(deps: {
       )
       return sizes.flat().map((size) => Option.fromNullOr(size))
     } catch (error) {
-      if (!(error instanceof Error) || !error.message.includes('probeBatch')) throw error
+      if (!(error instanceof Error) || !error.message.includes('relayProbe:batch')) throw error
       return await Promise.all(urls.map(async (url) => Option.fromNullOr(await probe(url))))
     }
   }

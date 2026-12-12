@@ -402,15 +402,20 @@ it('sizes a batch of sources in one action and closes with admission', async () 
     'action',
     { secret: string; sourceUrls: string[] },
     (number | null)[]
-  >('relayWorker:probeBatch')
+  >('relayProbe:batch')
   const requested: string[] = []
   vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
     requested.push(`${init.method} ${url}`)
-    if (url.endsWith('/sized.jpg')) return new Response(null, { headers: { 'Content-Length': '42' } })
+    if (url.endsWith('/sized.jpg'))
+      return new Response(null, { headers: { 'Content-Length': '42' } })
     if (url.endsWith('/broken.jpg')) throw new Error('socket closed')
-    if (url.endsWith('/flaky.jpg') && requested.filter((line) => line.endsWith('/flaky.jpg')).length === 1)
+    if (
+      url.endsWith('/flaky.jpg') &&
+      requested.filter((line) => line.endsWith('/flaky.jpg')).length === 1
+    )
       throw new Error('socket closed once')
-    if (url.endsWith('/flaky.jpg')) return new Response(null, { headers: { 'Content-Length': '7' } })
+    if (url.endsWith('/flaky.jpg'))
+      return new Response(null, { headers: { 'Content-Length': '7' } })
     return new Response(null)
   })
   const sourceUrls = [
@@ -484,9 +489,7 @@ it('yields safely when approaching deadline and resumes remaining chunks on next
   await t.action(run, { id })
   expect(starts).toEqual([0])
   const midResult = await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })
-  expect(midResult).toEqual([
-    expect.objectContaining({ status: 'queued', offset: chunk }),
-  ])
+  expect(midResult).toEqual([expect.objectContaining({ status: 'queued', offset: chunk })])
   vi.setSystemTime(Date.now() + 10_000)
   await t.action(run, { id })
   expect(starts).toEqual([0, chunk])
