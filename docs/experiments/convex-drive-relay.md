@@ -68,7 +68,16 @@ A second 200-file sweep took 8.2 seconds: 0.7 seconds to size the sources and 7.
 All 200 jobs completed with no failures or retries, under 200 distinct Drive file ids, and no Drive rate limit surfaced as a job retry.
 Against the extrapolated 454 seconds this is about 56 times, still below the simulated figure.
 The 7.5-second transfer phase includes 1.2 seconds for the submission call itself.
-Each cap was measured once, with 5 to 19 kB images; larger files and sweeps above 200 files were not tested.
+Each cap was measured once, with 5 to 19 kB images; larger files were not tested.
+
+A trial then ran transfers of files up to 2 MiB in an action outside the Node runtime, with 128 transfers per action.
+It was not kept.
+A 200-file sweep completed in 9.0 seconds, no faster than the Node workers, so Node start-up is not what bounds the transfer phase.
+A 400-file sweep completed 357 files within 10 seconds and left 43 leased with an open Drive session and no recorded error; the cause was not found because the deployment logs for that window could not be retrieved.
+After the trial was reverted and the Node relay redeployed, lease expiry reclaimed all 43 after 11 minutes, and the sweep ended with 400 completed jobs, no failures, and 400 distinct Drive file ids.
+That is the only live observation of lease recovery, and it shows a stranded transfer waits the full 11-minute lease before it is retried.
+The Node relay at the 256 cap has not been run above 200 files, so whether it strands transfers at that scale is unknown.
+In both 200-file runs the first file completed about 2.5 seconds after submission, which bounds what a single wave can gain.
 Status polling every 200 ms bounds the timing resolution.
 Completion was read from authenticated status, where each job's confirmed offset equals its total; Drive files were not re-downloaded or hashed.
 Convex usage, billing, and Drive quota limits under sustained parallel transfers were not measured.
