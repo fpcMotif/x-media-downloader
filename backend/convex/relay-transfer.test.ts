@@ -408,6 +408,9 @@ it('sizes a batch of sources in one action and closes with admission', async () 
     requested.push(`${init.method} ${url}`)
     if (url.endsWith('/sized.jpg')) return new Response(null, { headers: { 'Content-Length': '42' } })
     if (url.endsWith('/broken.jpg')) throw new Error('socket closed')
+    if (url.endsWith('/flaky.jpg') && requested.filter((line) => line.endsWith('/flaky.jpg')).length === 1)
+      throw new Error('socket closed once')
+    if (url.endsWith('/flaky.jpg')) return new Response(null, { headers: { 'Content-Length': '7' } })
     return new Response(null)
   })
   const sourceUrls = [
@@ -416,9 +419,11 @@ it('sizes a batch of sources in one action and closes with admission', async () 
     'https://127.0.0.1/private.jpg',
     'https://pbs.twimg.com/media/broken.jpg',
     'https://pbs.twimg.com/media/sized.jpg',
+    'https://pbs.twimg.com/media/flaky.jpg',
   ]
   await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
-  expect(await t.action(probeBatch, { secret, sourceUrls })).toEqual([42, null, null, null, 42])
+  expect(await t.action(probeBatch, { secret, sourceUrls })).toEqual([42, null, null, null, 42, 7])
+  expect(requested.filter((line) => line.endsWith('/broken.jpg'))).toHaveLength(2)
   expect(requested.every((line) => line.startsWith('HEAD https://pbs.twimg.com/'))).toBe(true)
   await expect(t.action(probeBatch, { secret: 'wrong', sourceUrls })).rejects.toThrow()
   await t.mutation(control, { secret, enabled: true, accepting: false, connected: true })

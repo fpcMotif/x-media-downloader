@@ -63,6 +63,7 @@ const THROTTLE_MAX_MS = 30_000
 const THROTTLE_JITTER_MS = 250
 const MAX_PROBE_URLS = 200
 const PROBE_LANES = 100
+const PROBE_ATTEMPTS = 2
 const isValidValidator = (val: string): boolean => STRONG_ETAG.test(val) || HTTP_DATE.test(val)
 
 class RelayStopped extends Error {}
@@ -259,10 +260,13 @@ export const probeBatch = action({
     let cursor = 0
     const lane = async (): Promise<void> => {
       for (let index = cursor++; index < sourceUrls.length; index = cursor++) {
-        try {
-          sizes[index] = await sourceSize(sourceUrls[index]!, () => admitted(null))
-        } catch (error) {
-          if (error instanceof AdmissionClosed) throw error
+        for (let attempt = 0; attempt < PROBE_ATTEMPTS && sizes[index] === null; attempt++) {
+          try {
+            sizes[index] = await sourceSize(sourceUrls[index]!, () => admitted(null))
+          } catch (error) {
+            if (error instanceof AdmissionClosed) throw error
+            if (error instanceof UnsafeSourceUrlError) break
+          }
         }
       }
     }

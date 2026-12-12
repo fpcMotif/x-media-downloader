@@ -53,7 +53,16 @@ The first run used the deployed single-lease relay; the second ran after deployi
 
 The live speedup at 20 files is 11.6 times, against about 117 times in the 200-file simulation.
 Twenty files fill only 20 of the 64 transfer slots, so the run measures one parallel wave plus fixed start-up cost.
-The serial relay took 2.1 seconds per file, so its time grows with the sweep; a larger live sweep is needed to show how far the gap widens.
+
+A 200-file sweep on the per-job-lease relay then took 20.1 seconds: 7.4 seconds to size the sources and 12.7 seconds from submission to the last confirmed status.
+All 200 jobs completed with no failures or retries, under 200 distinct Drive file ids.
+The single-lease relay was not re-run at 200 files; at its measured 2.1 seconds per file and 0.155 seconds per probe it extrapolates to about 454 seconds.
+That puts the live speedup near 23 times overall and 33 times for the transfer phase alone.
+
+The live figure falls short of the simulation because a transfer in a full parallel wave took about 4 seconds, against 2.1 seconds when it ran alone.
+Sizing 200 sources took 3 to 5 seconds in repeat runs whether sent as one `probeBatch` call or split across twenty, so the limit sits beyond the action's own fan-out.
+One of 1,200 repeat probes returned no size; `probeBatch` now tries a source twice before reporting it unknown.
+Whether more than 64 parallel transfers would help, or trip Drive's request quota, was not tested.
 Status polling every 200 ms bounds the timing resolution.
 Completion was read from authenticated status, where each job's confirmed offset equals its total; Drive files were not re-downloaded or hashed.
 Convex usage, billing, and Drive quota behavior at 64 parallel transfers were not measured.
