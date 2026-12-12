@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { Schema } from 'effect'
+import { Option, Schema } from 'effect'
 import { makeAdmissionGate, PROBE_CONCURRENCY } from './admission-gate'
 import { Settings, type MediaItem } from '@/packages/schema'
 import type { SavedIndex } from '@/packages/sync/saved-index'
@@ -77,6 +77,31 @@ describe('makeAdmissionGate', () => {
       readTodayBudget: async () => ({ bytes: 0, count: 0 }),
     })
     await expect(gate.admit([item({ id: 'remote', postId: 'post' })])).rejects.toThrow(/size/)
+  })
+
+  it('sizes a whole remote sweep in one batched probe and refuses any unknown size', async () => {
+    const probe = vi.fn<SizeProbePort['probe']>(async () => 1)
+    const probeMany = vi.fn<NonNullable<SizeProbePort['probeMany']>>(async (urls) =>
+      urls.map((url) => (url.endsWith('unknown') ? Option.none() : Option.some(7))),
+    )
+    const gate = makeAdmissionGate({
+      getSettings: async () => baseSettings({ convexDriveEnabled: true, saveToDisk: false }),
+      savedMediaIndex: savedIndexReturning([]),
+      queryConvexMedia,
+      sizeProbe: { probe },
+      remoteSizeProbe: { probe, probeMany },
+      readTodayBudget: async () => ({ bytes: 0, count: 0 }),
+    })
+    const items = Array.from({ length: 30 }, (_, i) => item({ id: `r${i}`, postId: `T${i}` }))
+    const result = await gate.admit(items)
+    expect(result.admitted).toEqual(items)
+    expect([...result.sizeById.values()]).toEqual(items.map(() => 7))
+    expect(probeMany).toHaveBeenCalledTimes(1)
+    expect(probeMany).toHaveBeenCalledWith(items.map((entry) => entry.url))
+    expect(probe).not.toHaveBeenCalled()
+    await expect(gate.admit([...items, item({ id: 'unknown', postId: 'post' })])).rejects.toThrow(
+      /size/,
+    )
   })
 
   it('does not re-admit server-owned media into a local save after switching settings', async () => {

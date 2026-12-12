@@ -10,6 +10,7 @@ import { guessMime } from '@/packages/cloud/types'
 import type { UploadSummary } from '@/packages/cloud/upload-job'
 import { localDay } from '@/packages/download/daily-budget'
 import type { CloudHistoryNotice, UploadCandidate } from '@/packages/cloud/execution'
+import type { SizeProbePort } from '@/packages/download/size-probe'
 
 const Receipt = Schema.Struct({
   mediaId: Schema.String,
@@ -33,6 +34,8 @@ const BatchItemResult = Schema.Struct({
   created: Schema.Boolean,
 })
 const BatchAcceptance = Schema.Array(BatchItemResult)
+const ProbedSizes = Schema.Array(Schema.NullOr(Schema.Number))
+const PROBE_BATCH = 200
 const Setup = Schema.Struct({ available: Schema.Boolean, reason: Schema.NullOr(Schema.String) })
 const Status = Schema.Array(
   Schema.Struct({
@@ -57,6 +60,7 @@ export interface RemoteUploadPort {
   readonly reconcile: () => Promise<void>
   readonly setup: () => Promise<RelaySetup>
   readonly probe: (url: string) => Promise<number | null>
+  readonly probeMany: NonNullable<SizeProbePort['probeMany']>
   readonly control: (enabled: boolean, accepting: boolean, connected: boolean) => Promise<void>
   readonly disconnect: () => Promise<void>
   readonly retry: () => Promise<void>
@@ -486,10 +490,33 @@ export function makeRemoteUpload(deps: {
     const result = await call(settings, 'action', 'relayWorker:probe', { sourceUrl: url })
     return Schema.decodeUnknownSync(Schema.NullOr(Schema.Number))(result)
   }
+  const probeMany: RemoteUploadPort['probeMany'] = async (urls) => {
+    if (urls.length === 0) return []
+    const settings = await deps.getSettings()
+    const pages = Array.from({ length: Math.ceil(urls.length / PROBE_BATCH) }, (_, index) =>
+      urls.slice(index * PROBE_BATCH, (index + 1) * PROBE_BATCH),
+    )
+    try {
+      const sizes = await Promise.all(
+        pages.map(async (sourceUrls) => {
+          const page = Schema.decodeUnknownSync(ProbedSizes)(
+            await call(settings, 'action', 'relayWorker:probeBatch', { sourceUrls }),
+          )
+          if (page.length !== sourceUrls.length) throw new Error('Relay probe reply was incomplete')
+          return page
+        }),
+      )
+      return sizes.flat().map((size) => Option.fromNullOr(size))
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('probeBatch')) throw error
+      return await Promise.all(urls.map(async (url) => Option.fromNullOr(await probe(url))))
+    }
+  }
   return {
     budget,
     summary,
     probe,
+    probeMany,
     control,
     record,
     owns: async (mediaId) => (await readForOwnership()).some((row) => row.mediaId === mediaId),

@@ -141,6 +141,7 @@ export interface CloudUpload {
   readonly remoteOwns: (mediaId: string) => Promise<boolean>
   readonly relayBudget: (day: string) => Promise<{ bytes: number; count: number }>
   readonly relayProbe: (url: string) => Promise<number | null>
+  readonly relayProbeMany: RemoteUploadPort['probeMany']
   readonly relaySetup: () => Promise<RelaySetup>
   readonly setRelayControl: (
     enabled: boolean,
@@ -1013,6 +1014,7 @@ export const makeCloudUpload = (deps: CloudUploadDeps): CloudUpload => {
     relayBudget: remote.budget,
     remoteOwns: remote.owns,
     relayProbe: remote.probe,
+    relayProbeMany: remote.probeMany,
     relaySetup: remote.setup,
     setRelayControl: remote.control,
     uploadQueue,

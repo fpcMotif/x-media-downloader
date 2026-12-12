@@ -739,7 +739,7 @@ const admissionGate = makeAdmissionGate({
   savedMediaIndex,
   queryConvexMedia,
   sizeProbe: makeSizeProbe({ fetch: (url, init) => headFetch(url, init) }),
-  remoteSizeProbe: { probe: cloudUpload.relayProbe },
+  remoteSizeProbe: { probe: cloudUpload.relayProbe, probeMany: cloudUpload.relayProbeMany },
   remoteOwns: cloudUpload.remoteOwns,
   readTodayBudget: async () => {
     const local = await budgetStore.readToday()

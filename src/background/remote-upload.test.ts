@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { Schema } from 'effect'
+import { Option, Schema } from 'effect'
 import { Settings, type JsonValue, type MediaItem } from '@/packages/schema'
 import type { DurableStore } from '@/packages/kernel/durable-store'
 import { decideQueueStart } from '@/packages/download/queue-start'
@@ -420,5 +420,59 @@ describe('metadata-only queue acceptance', () => {
 
     await remote.owns('m1')
     expect(get).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('batched remote size probe', () => {
+  const urls = Array.from(
+    { length: 250 },
+    (_, index) => `https://pbs.twimg.com/media/p${index}.jpg`,
+  )
+  const ProbeCall = Schema.Struct({
+    path: Schema.String,
+    args: Schema.Struct({
+      sourceUrls: Schema.optionalKey(Schema.Array(Schema.String)),
+      sourceUrl: Schema.optionalKey(Schema.String),
+    }),
+  })
+  const makeProbeRemote = (batchSupported: boolean) => {
+    const paths: string[] = []
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store: memoryStore(),
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const call = Schema.decodeUnknownSync(ProbeCall)(JSON.parse(bodyText(init)))
+        paths.push(call.path)
+        if (call.path === 'relayWorker:probe') return Response.json({ status: 'success', value: 9 })
+        if (!batchSupported)
+          return Response.json({
+            status: 'error',
+            errorMessage: "Could not find public function for 'relayWorker:probeBatch'",
+          })
+        return Response.json({
+          status: 'success',
+          value: (call.args.sourceUrls ?? []).map((url) => (url.endsWith('p3.jpg') ? null : 5)),
+        })
+      },
+    })
+    return { paths, remote }
+  }
+
+  it('sizes 250 sources in two action calls, preserving order and unknown sizes', async () => {
+    const { paths, remote } = makeProbeRemote(true)
+    const sizes = await remote.probeMany(urls)
+    expect(sizes).toHaveLength(250)
+    expect(sizes[3]).toEqual(Option.none())
+    expect(sizes.filter((size) => Option.contains(size, 5))).toHaveLength(249)
+    expect(paths).toEqual(['relayWorker:probeBatch', 'relayWorker:probeBatch'])
+  })
+
+  it('falls back to per-source probes on a deployment without the batch action', async () => {
+    const { paths, remote } = makeProbeRemote(false)
+    expect(await remote.probeMany(urls.slice(0, 3))).toEqual(
+      [9, 9, 9].map((size) => Option.some(size)),
+    )
+    expect(paths.filter((path) => path === 'relayWorker:probe')).toHaveLength(3)
   })
 })

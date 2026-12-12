@@ -1,4 +1,4 @@
-import { v } from 'convex/values'
+import { v, type Infer } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import {
   mutation,
@@ -10,7 +10,10 @@ import {
 import type { Doc, Id } from './_generated/dataModel'
 import { assertSecret } from './auth'
 import {
+  DISABLED_POLL_MS,
   LEASE_MS,
+  MAX_ACTIVE,
+  WORKER_SLOTS,
   limits,
   publicJob,
   relayDoc,
@@ -26,8 +29,10 @@ import {
 } from '../../src/packages/kernel/source-policy'
 
 const MAX_BATCH_ITEMS = 200
-const worker = makeFunctionReference<'action', { id: Id<'relay_jobs'> }, null>('relayWorker:run')
+const worker = makeFunctionReference<'action', { id?: Id<'relay_jobs'> }, null>('relayWorker:run')
 const wakeRef = makeFunctionReference<'mutation', { id: Id<'relay_jobs'> }, null>('relay:wake')
+const kickRef = makeFunctionReference<'mutation', Record<string, never>, null>('relay:kick')
+const MAX_WORKERS = Math.ceil(MAX_ACTIVE / WORKER_SLOTS)
 const hosts = [...X_MEDIA_HOSTS, ...META_MEDIA_HOSTS]
 
 function visible(job: Doc<'relay_jobs'>) {
@@ -104,11 +109,16 @@ export const control = mutation({
     const queued = await ctx.db
       .query('relay_jobs')
       .withIndex('by_status_next', (q) => q.eq('status', 'queued'))
-      .take(100)
-    await Promise.all(queued.map((job) => ctx.scheduler.runAfter(0, worker, { id: job._id })))
+      .take(MAX_ACTIVE)
+    await startWorkers(ctx, queued.length)
     return null
   },
 })
+
+async function startWorkers(ctx: MutationCtx, jobs: number): Promise<void> {
+  const count = Math.min(MAX_WORKERS, Math.ceil(jobs / WORKER_SLOTS))
+  await Promise.all(Array.from({ length: count }, () => ctx.scheduler.runAfter(0, worker, {})))
+}
 
 async function submitBatchCore(
   ctx: MutationCtx,
@@ -242,9 +252,9 @@ async function submitBatchCore(
     delta.count += 1
     usageDeltas.set(usageKey, delta)
 
-    await ctx.scheduler.runAfter(0, worker, { id })
     resultMap.set(`${input.deviceId}:${input.mediaId}`, { mediaId: input.mediaId, id, created: true })
   }
+  await startWorkers(ctx, toInsert.length)
 
   for (const delta of usageDeltas.values()) {
     const usage = await ctx.db
@@ -341,39 +351,128 @@ export const retry = mutation({
   },
 })
 
+interface ClaimRequest {
+  readonly id?: Id<'relay_jobs'>
+  readonly limit: number
+  readonly fill: boolean
+}
+
+async function claimJobs(
+  ctx: MutationCtx,
+  request: ClaimRequest,
+): Promise<{ jobs: Doc<'relay_jobs'>[]; backlog: boolean }> {
+  const c = await controls(ctx)
+  const now = Date.now()
+  const disabled = !c.enabled || process.env.RELAY_ENABLED !== 'true'
+  const uploading = await ctx.db
+    .query('relay_jobs')
+    .withIndex('by_status_next', (q) => q.eq('status', 'uploading'))
+    .take(MAX_ACTIVE * 2)
+  const live = uploading.filter((job) => job.leaseUntil > now).length
+  let room = Math.max(0, Math.min(request.limit, MAX_ACTIVE - live))
+  const hint = request.id ? await ctx.db.get(request.id) : null
+  const expired = request.fill ? uploading.filter((job) => job.leaseUntil <= now) : []
+  const due =
+    request.fill && !disabled
+      ? await ctx.db
+          .query('relay_jobs')
+          .withIndex('by_status_next', (q) => q.eq('status', 'queued').lte('nextAt', now))
+          .take(room + 1)
+      : []
+  const candidates = new Map<Id<'relay_jobs'>, Doc<'relay_jobs'>>()
+  for (const job of [...(hint ? [hint] : []), ...expired, ...due]) candidates.set(job._id, job)
+
+  const jobs: Doc<'relay_jobs'>[] = []
+  let backlog = false
+  let waiting = false
+  for (const job of candidates.values()) {
+    if (job.status === 'completed' || job.status === 'failed') continue
+    const revoked = !c.connected || c.epoch !== job.epoch
+    if (revoked || now - job.acceptedAt >= job.maxElapsedMs) {
+      await ctx.db.patch(job._id, {
+        status: 'failed',
+        error: revoked ? 'Backend Drive authorization revoked' : 'Elapsed-time limit reached',
+        at: now,
+      })
+      continue
+    }
+    if (disabled) {
+      waiting = true
+      continue
+    }
+    if (job.status === 'uploading' && job.leaseUntil > now) continue
+    if (job.nextAt > now) {
+      await ctx.scheduler.runAfter(job.nextAt - now, wakeRef, { id: job._id })
+      continue
+    }
+    if (room <= 0) {
+      backlog = true
+      continue
+    }
+    const leased: Doc<'relay_jobs'> = {
+      ...job,
+      fence: job.fence + 1,
+      leaseUntil: now + LEASE_MS,
+      status: 'uploading',
+      at: now,
+    }
+    await ctx.db.replace(job._id, leased)
+    jobs.push(leased)
+    room--
+  }
+  if (jobs.length > 0) await ctx.scheduler.runAfter(LEASE_MS + 1000, kickRef, {})
+  if (disabled && request.fill) {
+    const queued =
+      waiting ||
+      (await ctx.db
+        .query('relay_jobs')
+        .withIndex('by_status_next', (q) => q.eq('status', 'queued'))
+        .first()) !== null
+    if (queued) await ctx.scheduler.runAfter(DISABLED_POLL_MS, worker, {})
+  } else if (disabled && waiting && request.id) {
+    await ctx.scheduler.runAfter(DISABLED_POLL_MS, wakeRef, { id: request.id })
+  }
+  return { jobs, backlog }
+}
+
 export const claim = internalMutation({
   args: { id: v.id('relay_jobs') },
   returns: v.union(relayDoc, v.null()),
   handler: async (ctx, { id }) => {
-    const job = await ctx.db.get(id)
-    if (!job || job.status === 'completed' || job.status === 'failed') return null
-    const c = await controls(ctx)
+    const { jobs } = await claimJobs(ctx, { id, limit: 1, fill: false })
+    return jobs[0] ?? null
+  },
+})
+
+export const claimBatch = internalMutation({
+  args: { id: v.optional(v.id('relay_jobs')), limit: v.number() },
+  returns: v.object({ jobs: v.array(relayDoc), backlog: v.boolean() }),
+  handler: async (ctx, { id, limit }) => {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > WORKER_SLOTS)
+      throw new Error('Invalid claim limit')
+    return await claimJobs(ctx, { ...(id ? { id } : {}), limit, fill: true })
+  },
+})
+
+export const kick = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
     const now = Date.now()
-    if (!c.connected || c.epoch !== job.epoch || now - job.acceptedAt >= job.maxElapsedMs) {
-      await ctx.db.patch(id, {
-        status: 'failed',
-        error:
-          !c.connected || c.epoch !== job.epoch
-            ? 'Backend Drive authorization revoked'
-            : 'Elapsed-time limit reached',
-        at: now,
-      })
+    const uploading = await ctx.db
+      .query('relay_jobs')
+      .withIndex('by_status_next', (q) => q.eq('status', 'uploading'))
+      .take(MAX_ACTIVE * 2)
+    if (uploading.some((job) => job.leaseUntil <= now)) {
+      await ctx.scheduler.runAfter(0, worker, {})
       return null
     }
-    if (!c.enabled || process.env.RELAY_ENABLED !== 'true') {
-      await ctx.scheduler.runAfter(60_000, wakeRef, { id })
-      return null
-    }
-    const due = Math.max(c.leaseUntil, job.nextAt)
-    if (due > now) {
-      await ctx.scheduler.runAfter(due - now, wakeRef, { id })
-      return null
-    }
-    const fence = c.fence + 1
-    await ctx.db.patch(c._id, { active: id, fence, leaseUntil: now + LEASE_MS })
-    await ctx.db.patch(id, { fence, leaseUntil: now + LEASE_MS, status: 'uploading', at: now })
-    await ctx.scheduler.runAfter(LEASE_MS, wakeRef, { id })
-    return await ctx.db.get(id)
+    const next = await ctx.db
+      .query('relay_jobs')
+      .withIndex('by_status_next', (q) => q.eq('status', 'queued'))
+      .first()
+    if (next) await ctx.scheduler.runAfter(Math.max(0, next.nextAt - now), worker, {})
+    return null
   },
 })
 
@@ -400,81 +499,117 @@ export const admissionAllowed = internalQuery({
   },
 })
 
+function holdsLease(
+  job: Doc<'relay_jobs'> | null,
+  c: Doc<'relay_control'> | null,
+  fence: number,
+  now: number,
+): job is Doc<'relay_jobs'> {
+  return !!(
+    job &&
+    c &&
+    c.connected &&
+    c.epoch === job.epoch &&
+    job.fence === fence &&
+    job.leaseUntil > now &&
+    job.status === 'uploading'
+  )
+}
+
+const leaseRef = { id: v.id('relay_jobs'), fence: v.number() }
+
 export const authorized = internalQuery({
-  args: { id: v.id('relay_jobs'), fence: v.number() },
+  args: leaseRef,
   returns: v.boolean(),
   handler: async (ctx, { id, fence }) => {
-    const job = await ctx.db.get(id)
     const c = await ctx.db
       .query('relay_control')
       .withIndex('by_key', (q) => q.eq('key', 'drive'))
       .unique()
-    return !!(
-      job &&
-      c &&
-      c.enabled &&
+    return (
+      !!c?.enabled &&
       process.env.RELAY_ENABLED === 'true' &&
-      c.connected &&
-      c.epoch === job.epoch &&
-      c.active === id &&
-      c.fence === fence &&
-      c.leaseUntil > Date.now() &&
-      job.status === 'uploading'
+      holdsLease(await ctx.db.get(id), c, fence, Date.now())
     )
   },
 })
 
-export const checkpoint = internalMutation({
-  args: {
-    id: v.id('relay_jobs'),
-    fence: v.number(),
-    progress: v.object(relayProgress),
-    release: v.boolean(),
-    completed: v.boolean(),
-    error: v.optional(v.string()),
-    permanent: v.optional(v.boolean()),
-  },
-  returns: v.boolean(),
-  handler: async (ctx, args) => {
-    const job = await ctx.db.get(args.id)
-    const c = await controls(ctx)
+export const authorizedBatch = internalQuery({
+  args: { leases: v.array(v.object(leaseRef)) },
+  returns: v.array(v.boolean()),
+  handler: async (ctx, { leases }) => {
+    const c = await ctx.db
+      .query('relay_control')
+      .withIndex('by_key', (q) => q.eq('key', 'drive'))
+      .unique()
     const now = Date.now()
-    if (
-      !job ||
-      !c.connected ||
-      c.epoch !== job.epoch ||
-      c.active !== args.id ||
-      c.fence !== args.fence ||
-      c.leaseUntil <= now ||
-      job.status !== 'uploading'
-    )
-      return false
-    const failures = job.failures + (args.error ? 1 : 0)
-    const failed = args.error && (args.permanent || failures >= job.maxRetries)
-    let status: Doc<'relay_jobs'>['status'] = 'uploading'
-    if (args.completed) status = 'completed'
-    else if (failed) status = 'failed'
-    else if (args.release) status = 'queued'
-    const nextAt = now + (args.error ? 2 ** failures * 1000 : 0)
-    await ctx.db.patch(job._id, {
-      ...args.progress,
-      status,
-      failures,
-      nextAt,
-      at: now,
-      error: args.error,
-    })
-    if (args.release || args.completed || failed) {
-      await ctx.db.patch(c._id, { active: undefined, leaseUntil: 0 })
-      if (status === 'queued')
-        await ctx.scheduler.runAfter(Math.max(0, nextAt - now), worker, { id: job._id })
-      const next = await ctx.db
-        .query('relay_jobs')
-        .withIndex('by_status_next', (q) => q.eq('status', 'queued'))
-        .first()
-      if (next && next._id !== job._id)
-        await ctx.scheduler.runAfter(Math.max(0, next.nextAt - now), worker, { id: next._id })
-    }
-    return true
+    const open = !!c?.enabled && process.env.RELAY_ENABLED === 'true'
+    const jobs = await Promise.all(leases.map((lease) => ctx.db.get(lease.id)))
+    return leases.map((lease, index) => open && holdsLease(jobs[index] ?? null, c, lease.fence, now))
   },
+})
+
+const checkpointEntry = {
+  ...leaseRef,
+  progress: v.object(relayProgress),
+  release: v.boolean(),
+  completed: v.boolean(),
+  error: v.optional(v.string()),
+  permanent: v.optional(v.boolean()),
+}
+const checkpointValidator = v.object(checkpointEntry)
+
+async function applyCheckpoint(
+  ctx: MutationCtx,
+  c: Doc<'relay_control'>,
+  now: number,
+  args: Infer<typeof checkpointValidator>,
+): Promise<{ accepted: boolean; requeueIn: number | null }> {
+  const job = await ctx.db.get(args.id)
+  if (!holdsLease(job, c, args.fence, now)) return { accepted: false, requeueIn: null }
+  const failures = job.failures + (args.error ? 1 : 0)
+  const failed = args.error && (args.permanent || failures >= job.maxRetries)
+  let status: Doc<'relay_jobs'>['status'] = 'uploading'
+  if (args.completed) status = 'completed'
+  else if (failed) status = 'failed'
+  else if (args.release) status = 'queued'
+  const nextAt = now + (args.error ? 2 ** failures * 1000 : 0)
+  await ctx.db.patch(job._id, {
+    ...args.progress,
+    status,
+    failures,
+    nextAt,
+    at: now,
+    error: args.error,
+  })
+  return { accepted: true, requeueIn: status === 'queued' ? Math.max(0, nextAt - now) : null }
+}
+
+async function applyCheckpoints(
+  ctx: MutationCtx,
+  entries: ReadonlyArray<Infer<typeof checkpointValidator>>,
+): Promise<boolean[]> {
+  const c = await controls(ctx)
+  const now = Date.now()
+  const accepted: boolean[] = []
+  const delays = new Set<number>()
+  for (const entry of entries) {
+    const result = await applyCheckpoint(ctx, c, now, entry)
+    accepted.push(result.accepted)
+    if (result.requeueIn !== null) delays.add(result.requeueIn)
+  }
+  await Promise.all([...delays].map((delay) => ctx.scheduler.runAfter(delay, worker, {})))
+  return accepted
+}
+
+export const checkpoint = internalMutation({
+  args: checkpointEntry,
+  returns: v.boolean(),
+  handler: async (ctx, args) => (await applyCheckpoints(ctx, [args]))[0] ?? false,
+})
+
+export const checkpointBatch = internalMutation({
+  args: { entries: v.array(checkpointValidator) },
+  returns: v.array(v.boolean()),
+  handler: async (ctx, { entries }) => await applyCheckpoints(ctx, entries),
 })
