@@ -74,10 +74,26 @@ Authenticated public status excludes sessions and credentials.
 
 ## Transfer constraints
 
-One global fenced lease permits one transfer worker at a time.
-Each Node action processes at most one 8 MiB chunk with a 120-second local deadline.
+Each job holds its own fenced lease, so transfers run in parallel.
+At most 256 leases are live at once, and one Node action runs up to 32 transfers.
+A worker action claims a batch of due jobs, refills its free slots as transfers finish, and stops claiming after 90 seconds.
+It shares one Drive access token and one batch of pre-generated file identities across its transfers.
+Authorization checks and checkpoints from concurrent transfers are coalesced into batch calls.
+Each transfer still checks its lease before every outbound request and at every checkpoint.
+A fresh job opens its Drive session while the source downloads.
+It skips the initial reconciliation read, because no creation was attempted under an identity allocated in the same run.
+Drive's own completion reply confirms the file identity and size; a reply that lacks either falls back to the reconciliation read.
+Chunk buffers share a 96 MiB budget per action, so twelve full 8 MiB chunks can be in memory at once.
+The action keeps its 120-second local deadline; a transfer cut off by it is requeued without spending a retry.
 The eleven-minute lease exceeds Convex's documented ten-minute action deadline.
-A scheduled watchdog recovers an abandoned lease; every checkpoint checks the fencing token.
+A scheduled sweep reclaims expired leases; reclaiming raises the job's fencing token, which every checkpoint checks.
+
+A Drive rate-limit reply (429, 503, or a rate-limit 403) is not a job failure.
+The worker honors `Retry-After`, halves its transfer slots, and retries idempotent requests up to four times.
+A rate-limited chunk upload re-reads Drive's confirmed offset before it sends more bytes.
+
+The extension sizes a whole sweep through one `relayProbe:batch` action call per 200 sources.
+It falls back to one probe call per source on a deployment that lacks that action.
 
 Drive file and folder identities are allocated and persisted before creation.
 The worker reconciles the stable file identity before retrying ambiguous creation or completion.

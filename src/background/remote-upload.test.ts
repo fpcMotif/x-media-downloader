@@ -1,5 +1,6 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { Schema } from 'effect'
+import { Option, Schema } from 'effect'
 import { Settings, type JsonValue, type MediaItem } from '@/packages/schema'
 import type { DurableStore } from '@/packages/kernel/durable-store'
 import { decideQueueStart } from '@/packages/download/queue-start'
@@ -312,6 +313,119 @@ describe('metadata-only queue acceptance', () => {
     expect(calls.filter((c) => c.body.includes('relay:submitBatch'))).toHaveLength(1)
   })
 
+  it('chunks submitBatch requests to 200 items when recording 205 candidates', async () => {
+    const SubmitBatchCall = Schema.Struct({
+      path: Schema.String,
+      args: Schema.Struct({
+        items: Schema.Array(Schema.Struct({ mediaId: Schema.String })),
+      }),
+    })
+    const batchSizes: number[] = []
+    const store = memoryStore()
+    const candidates = Array.from({ length: 205 }, (_, index) => ({
+      ...item,
+      item: {
+        ...item.item,
+        id: `m${index}`,
+        url: `https://pbs.twimg.com/media/m${index}.jpg`,
+      },
+      filename: `twitter/m${index}.jpg`,
+    }))
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const parsed = Schema.decodeUnknownSync(SubmitBatchCall)(JSON.parse(bodyText(init)))
+        batchSizes.push(parsed.args.items.length)
+        if (parsed.args.items.length > 200) {
+          return Response.json({ status: 'error', errorMessage: 'Batch exceeds 200 items limit' })
+        }
+        return Response.json({
+          status: 'success',
+          value: parsed.args.items.map((entry) => ({
+            mediaId: entry.mediaId,
+            id: `job-${entry.mediaId}`,
+            created: true,
+          })),
+        })
+      },
+    })
+    const accepted = await remote.record(settings, candidates)
+    expect(batchSizes).toEqual([200, 5])
+    expect(accepted).toHaveLength(205)
+    expect(accepted).toEqual(candidates.map((candidate) => candidate.item.id))
+    expect((await remote.summary()).pending).toBe(205)
+  })
+
+  it('recovers 200 uncertain submissions in one round trip when all are new', async () => {
+    const store = memoryStore()
+    const rows = Array.from({ length: 200 }, (_, index) => ({
+      mediaId: `m${index}`,
+      deviceId: 'device',
+      deploymentUrl: settings.convexUrl,
+      sourceUrl: media.url,
+      path: 'twitter/image.jpg',
+      contentType: 'image/jpeg',
+      estimatedBytes: 4,
+      accepted: false,
+    }))
+    await store.set(rows)
+    const calls: string[] = []
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const body = bodyText(init)
+        calls.push(body)
+        await delay(5)
+        if (body.includes('relay:submitBatch'))
+          return Response.json({
+            status: 'success',
+            value: rows.map(({ mediaId }) => ({ mediaId, id: mediaId, created: true })),
+          })
+        return Response.json({ status: 'success', value: { id: 'job', created: true } })
+      },
+    })
+    await remote.retry()
+    expect(calls).toHaveLength(1)
+    expect(await store.get()).toEqual(rows.map((row) => Object.assign({}, row, { accepted: true })))
+  })
+
+  it('retries existing failures in bounded batches on their original deployment', async () => {
+    const store = memoryStore()
+    const rows = Array.from({ length: 202 }, (_, index) => ({
+      mediaId: `m${index}`,
+      deviceId: 'device',
+      deploymentUrl: 'https://old.convex.cloud',
+      syncSecret: 'old-secret',
+      sourceUrl: media.url,
+      path: 'twitter/image.jpg',
+      contentType: 'image/jpeg',
+      accepted: true,
+      historyOutcome: 'failed',
+    }))
+    await store.set(rows)
+    const sizes: number[] = []
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (url, init) => {
+        const body = bodyText(init)
+        expect(urlString(url)).toMatch(/^https:\/\/old\.convex\.cloud\//)
+        expect(body).toContain('old-secret')
+        expect(body).toContain('relay:retryBatch')
+        const { args } = Schema.decodeUnknownSync(StatusCall)(JSON.parse(body))
+        sizes.push(args.mediaIds.length)
+        return Response.json({ status: 'success', value: args.mediaIds.length })
+      },
+    })
+    await remote.retry()
+    expect(sizes).toEqual([200, 2])
+  })
+
   it('reconcile continues past a failing deployment', async () => {
     const store = memoryStore()
     const notices: CloudHistoryNotice[] = []
@@ -366,7 +480,7 @@ describe('metadata-only queue acceptance', () => {
     expect(batches[1]).toHaveLength(50)
   })
 
-  it('reconcile writes the store once per batch', async () => {
+  it('reconcile writes the store once for all batches', async () => {
     const baseStore = memoryStore()
     let sets = 0
     const store: DurableStore = {
@@ -383,7 +497,7 @@ describe('metadata-only queue acceptance', () => {
     await remote.record(settings, candidates)
     sets = 0
     await remote.reconcile()
-    expect(sets).toBe(2)
+    expect(sets).toBe(1)
     expect((await remote.summary()).succeeded).toBe(150)
   })
 
@@ -420,5 +534,59 @@ describe('metadata-only queue acceptance', () => {
 
     await remote.owns('m1')
     expect(get).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('batched remote size probe', () => {
+  const urls = Array.from(
+    { length: 250 },
+    (_, index) => `https://pbs.twimg.com/media/p${index}.jpg`,
+  )
+  const ProbeCall = Schema.Struct({
+    path: Schema.String,
+    args: Schema.Struct({
+      sourceUrls: Schema.optionalKey(Schema.Array(Schema.String)),
+      sourceUrl: Schema.optionalKey(Schema.String),
+    }),
+  })
+  const makeProbeRemote = (batchSupported: boolean) => {
+    const paths: string[] = []
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store: memoryStore(),
+      onHistoryNotice: () => {},
+      fetchImpl: async (_url, init) => {
+        const call = Schema.decodeUnknownSync(ProbeCall)(JSON.parse(bodyText(init)))
+        paths.push(call.path)
+        if (call.path === 'relayWorker:probe') return Response.json({ status: 'success', value: 9 })
+        if (!batchSupported)
+          return Response.json({
+            status: 'error',
+            errorMessage: "Could not find public function for 'relayProbe:batch'",
+          })
+        return Response.json({
+          status: 'success',
+          value: (call.args.sourceUrls ?? []).map((url) => (url.endsWith('p3.jpg') ? null : 5)),
+        })
+      },
+    })
+    return { paths, remote }
+  }
+
+  it('sizes 250 sources in two action calls, preserving order and unknown sizes', async () => {
+    const { paths, remote } = makeProbeRemote(true)
+    const sizes = await remote.probeMany(urls)
+    expect(sizes).toHaveLength(250)
+    expect(sizes[3]).toEqual(Option.none())
+    expect(sizes.filter((size) => Option.contains(size, 5))).toHaveLength(249)
+    expect(paths).toEqual(['relayProbe:batch', 'relayProbe:batch'])
+  })
+
+  it('falls back to per-source probes on a deployment without the batch action', async () => {
+    const { paths, remote } = makeProbeRemote(false)
+    expect(await remote.probeMany(urls.slice(0, 3))).toEqual(
+      [9, 9, 9].map((size) => Option.some(size)),
+    )
+    expect(paths.filter((path) => path === 'relayWorker:probe')).toHaveLength(3)
   })
 })

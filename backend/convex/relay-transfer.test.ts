@@ -19,7 +19,7 @@ const submit = makeFunctionReference<
   },
   { id: Id<'relay_jobs'>; created: boolean }
 >('relay:submit')
-const run = makeFunctionReference<'action', { id: Id<'relay_jobs'> }, null>('relayWorker:run')
+const run = makeFunctionReference<'action', { id?: Id<'relay_jobs'> }, null>('relayWorker:run')
 const status = makeFunctionReference<'query'>('relay:status')
 const control = makeFunctionReference<'mutation'>('relay:control')
 const secret = 'test-secret'
@@ -331,6 +331,152 @@ it('streams multiple chunks to completion within a single action invocation with
   ])
 })
 
+const realSetTimeout = globalThis.setTimeout
+async function finish(running: Promise<null>): Promise<void> {
+  let settled = false
+  const done = running.then(() => {
+    settled = true
+  })
+  for (let step = 0; step < 2000 && !settled; step++) {
+    await vi.advanceTimersByTimeAsync(250)
+    await new Promise((resolve) => realSetTimeout(resolve, 0))
+  }
+  await done
+}
+
+it('requeues with a delay and no failure when a Drive rate limit outlasts the in-action retries', async () => {
+  const t = convexTest(schema, modules)
+  const source = new Uint8Array([2, 4, 6, 8])
+  const jobs = makeFunctionReference<'mutation', { limit: number }, { jobs: { _id: string }[] }>(
+    'relay:claimBatch',
+  )
+  let limiting = true
+  let throttled = 0
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (url.includes('oauth2.googleapis.com')) return Response.json({ access_token: 'access' })
+    if (url.includes('generateIds')) return Response.json({ ids: ['stable-file'] })
+    if (url.includes('/drive/v3/files/stable-file')) return new Response(null, { status: 404 })
+    if (url.includes('pbs.twimg.com'))
+      return new Response(source, { headers: { 'Content-Length': '4', ETag: '"v1"' } })
+    if (init.method === 'POST') {
+      if (limiting) {
+        throttled++
+        return new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+      }
+      return new Response(null, {
+        headers: { Location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=private' },
+      })
+    }
+    if (init.body instanceof Uint8Array) return Response.json({ id: 'stable-file', size: '4' })
+    throw new Error('Unexpected HTTP request')
+  })
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const { id } = await t.mutation(submit, input)
+  await finish(t.action(run, { id }))
+  expect(throttled).toBe(5)
+  expect(await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })).toEqual([
+    expect.objectContaining({ status: 'queued', failures: 0 }),
+  ])
+  expect((await t.mutation(jobs, { limit: 1 })).jobs).toHaveLength(0)
+  limiting = false
+  vi.setSystemTime(Date.now() + 31_000)
+  await finish(t.action(run, { id }))
+  expect(await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })).toEqual([
+    expect.objectContaining({ status: 'completed', failures: 0, offset: 4, total: 4 }),
+  ])
+})
+
+it.each(['session', 'chunk'])(
+  'waits out a Drive rate limit on the %s request without spending a retry',
+  async (limited) => {
+    const t = convexTest(schema, modules)
+    const source = new Uint8Array([2, 4, 6, 8])
+    let remote: Uint8Array | null = null
+    let throttled = 0
+    let sourceReads = 0
+    let creations = 0
+    const slowDown = () => {
+      throttled++
+      return new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+    }
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+      if (url.includes('oauth2.googleapis.com')) return Response.json({ access_token: 'access' })
+      if (url.includes('generateIds')) return Response.json({ ids: ['stable-file'] })
+      if (url.includes('/drive/v3/files/stable-file')) return new Response(null, { status: 404 })
+      if (url.includes('pbs.twimg.com')) {
+        sourceReads++
+        return new Response(source, { headers: { 'Content-Length': '4', ETag: '"v1"' } })
+      }
+      if (init.method === 'POST') {
+        if (limited === 'session' && throttled === 0) return slowDown()
+        creations++
+        return new Response(null, {
+          headers: {
+            Location: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=private',
+          },
+        })
+      }
+      if (init.method === 'PUT' && !(init.body instanceof Uint8Array))
+        return new Response(null, { status: 308 })
+      if (init.body instanceof Uint8Array) {
+        if (limited === 'chunk' && throttled === 0) return slowDown()
+        remote = new Uint8Array(init.body)
+        return Response.json({ id: 'stable-file', size: '4' })
+      }
+      throw new Error('Unexpected HTTP request')
+    })
+    await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+    const { id } = await t.mutation(submit, input)
+    await finish(t.action(run, { id }))
+    expect(throttled).toBe(1)
+    expect(creations).toBe(1)
+    expect(sourceReads).toBe(limited === 'chunk' ? 2 : 1)
+    expect(remote).toEqual(source)
+    expect(await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })).toEqual([
+      expect.objectContaining({ status: 'completed', failures: 0, offset: 4, total: 4 }),
+    ])
+  },
+)
+
+it('sizes a batch of sources in one action and closes with admission', async () => {
+  const t = convexTest(schema, modules)
+  const probeBatch = makeFunctionReference<
+    'action',
+    { secret: string; sourceUrls: string[] },
+    (number | null)[]
+  >('relayProbe:batch')
+  const requested: string[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    requested.push(`${init.method} ${url}`)
+    if (url.endsWith('/sized.jpg'))
+      return new Response(null, { headers: { 'Content-Length': '42' } })
+    if (url.endsWith('/broken.jpg')) throw new Error('socket closed')
+    if (
+      url.endsWith('/flaky.jpg') &&
+      requested.filter((line) => line.endsWith('/flaky.jpg')).length === 1
+    )
+      throw new Error('socket closed once')
+    if (url.endsWith('/flaky.jpg'))
+      return new Response(null, { headers: { 'Content-Length': '7' } })
+    return new Response(null)
+  })
+  const sourceUrls = [
+    'https://pbs.twimg.com/media/sized.jpg',
+    'https://pbs.twimg.com/media/unsized.jpg',
+    'https://127.0.0.1/private.jpg',
+    'https://pbs.twimg.com/media/broken.jpg',
+    'https://pbs.twimg.com/media/sized.jpg',
+    'https://pbs.twimg.com/media/flaky.jpg',
+  ]
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  expect(await t.action(probeBatch, { secret, sourceUrls })).toEqual([42, null, null, null, 42, 7])
+  expect(requested.filter((line) => line.endsWith('/broken.jpg'))).toHaveLength(2)
+  expect(requested.every((line) => line.startsWith('HEAD https://pbs.twimg.com/'))).toBe(true)
+  await expect(t.action(probeBatch, { secret: 'wrong', sourceUrls })).rejects.toThrow()
+  await t.mutation(control, { secret, enabled: true, accepting: false, connected: true })
+  await expect(t.action(probeBatch, { secret, sourceUrls })).rejects.toThrow(/admission/)
+})
+
 it('yields safely when approaching deadline and resumes remaining chunks on next run', async () => {
   const t = convexTest(schema, modules)
   const chunk = 8 * 1024 * 1024
@@ -385,9 +531,7 @@ it('yields safely when approaching deadline and resumes remaining chunks on next
   await t.action(run, { id })
   expect(starts).toEqual([0])
   const midResult = await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })
-  expect(midResult).toEqual([
-    expect.objectContaining({ status: 'queued', offset: chunk }),
-  ])
+  expect(midResult).toEqual([expect.objectContaining({ status: 'queued', offset: chunk })])
   vi.setSystemTime(Date.now() + 10_000)
   await t.action(run, { id })
   expect(starts).toEqual([0, chunk])
@@ -395,5 +539,64 @@ it('yields safely when approaching deadline and resumes remaining chunks on next
   const finalResult = await t.query(status, { secret, deviceId: 'device', mediaIds: ['image'] })
   expect(finalResult).toEqual([
     expect.objectContaining({ status: 'completed', offset: source.length, fileId: 'stable-file' }),
+  ])
+})
+
+it('does not poison sibling jobs when one claimed job exceeds maxElapsedMs around shared token/identity flights', async () => {
+  vi.stubEnv('RELAY_MAX_ELAPSED_MS', '10000')
+  const t = convexTest(schema, modules)
+  const source = new Uint8Array([2, 4, 6, 8])
+  const completedIds = new Set<string>()
+  const t0 = Date.now()
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (url.includes('oauth2.googleapis.com')) {
+      vi.setSystemTime(t0 + 11_000)
+      return Response.json({ access_token: 'access' })
+    }
+    if (url.includes('generateIds')) return Response.json({ ids: ['file-2', 'file-1'] })
+    const fileMatch = /\/drive\/v3\/files\/([^?]+)/.exec(url)
+    if (fileMatch && (!init.method || init.method === 'GET')) {
+      const fileId = fileMatch[1]!
+      return completedIds.has(fileId)
+        ? Response.json({ id: fileId, size: String(source.byteLength), trashed: false })
+        : new Response(null, { status: 404 })
+    }
+    if (url.includes('pbs.twimg.com'))
+      return new Response(source, {
+        headers: { 'Content-Length': String(source.byteLength), ETag: '"shared-flight-etag"' },
+      })
+    if (init.method === 'POST') {
+      const body: { id: string } = JSON.parse(String(init.body))
+      return new Response(null, {
+        headers: {
+          Location: `https://www.googleapis.com/upload/drive/v3/files?upload_id=${body.id}`,
+        },
+      })
+    }
+    if (init.method === 'PUT' && init.body instanceof Uint8Array) {
+      const fileId = new URL(url).searchParams.get('upload_id')!
+      completedIds.add(fileId)
+      return Response.json({ id: fileId, size: String(init.body.byteLength) })
+    }
+    throw new Error(`Unexpected HTTP request: ${url}`)
+  })
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  await t.mutation(submit, { ...input, mediaId: 'expired-job', path: 'expired.jpg' })
+  vi.setSystemTime(t0 + 8_000)
+  await t.mutation(submit, { ...input, mediaId: 'healthy-job', path: 'healthy.jpg' })
+  vi.setSystemTime(t0 + 9_000)
+  await t.action(run, {})
+  const results = await t.query(status, {
+    secret,
+    deviceId: 'device',
+    mediaIds: ['expired-job', 'healthy-job'],
+  })
+  expect(results).toEqual([
+    expect.objectContaining({
+      mediaId: 'expired-job',
+      status: 'failed',
+      error: 'Elapsed-time limit reached',
+    }),
+    expect.objectContaining({ mediaId: 'healthy-job', status: 'completed' }),
   ])
 })

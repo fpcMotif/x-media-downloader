@@ -1,3 +1,5 @@
+import type { Option } from 'effect'
+
 export interface ProbeResponse {
   readonly ok: boolean
   readonly status: number
@@ -9,6 +11,9 @@ export type ProbeFetch = (url: string, init: { method: 'HEAD' }) => Promise<Prob
 export interface SizeProbePort {
   /** Probed byte size from content-length, or null when unknown/unavailable (never throws). */
   readonly probe: (url: string) => Promise<number | null>
+  readonly probeMany?: (
+    urls: ReadonlyArray<string>,
+  ) => Promise<ReadonlyArray<Option.Option<number>>>
 }
 
 export function makeSizeProbe(deps: { fetch: ProbeFetch }): SizeProbePort {

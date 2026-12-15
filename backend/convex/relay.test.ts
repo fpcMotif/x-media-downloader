@@ -2,6 +2,7 @@ import { convexTest } from 'convex-test'
 import { makeFunctionReference } from 'convex/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import schema from './schema'
+import { MAX_ACTIVE, WORKER_SLOTS } from './relayModel'
 import type { Doc, Id } from './_generated/dataModel'
 
 const claim = makeFunctionReference<'mutation', { id: Id<'relay_jobs'> }, Doc<'relay_jobs'> | null>(
@@ -41,6 +42,29 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it('requeues only eligible failures once per batch', async () => {
+  const t = convexTest(schema, modules)
+  const retryBatch = makeFunctionReference<'mutation'>('relay:retryBatch')
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const first = await t.mutation(submit, input)
+  const capped = await t.mutation(submit, { ...input, mediaId: 'capped' })
+  await t.run(async (ctx) => {
+    await ctx.db.patch(first.id, { status: 'failed' })
+    await ctx.db.patch(capped.id, { status: 'failed', failures: 100 })
+  })
+  const args = {
+    secret,
+    deviceId: input.deviceId,
+    mediaIds: ['image', 'image', 'capped', 'missing'],
+  }
+  expect(await t.mutation(retryBatch, args)).toBe(1)
+  expect(await t.mutation(retryBatch, args)).toBe(0)
+  await expect(t.mutation(retryBatch, { ...args, secret: 'bad' })).rejects.toThrow()
+  await expect(
+    t.mutation(retryBatch, { ...args, mediaIds: Array(201).fill('a') }),
+  ).rejects.toThrow()
+})
+
 it('authenticates durable idempotent acceptance and keeps sessions private', async () => {
   const t = convexTest(schema, modules)
   await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
@@ -69,7 +93,7 @@ it('authenticates durable idempotent acceptance and keeps sessions private', asy
   expect(await t.run((ctx) => ctx.db.query('upload_jobs').collect())).toEqual([])
 })
 
-it('drains accepted jobs during provider pause and fences expired workers globally', async () => {
+it('drains accepted jobs in parallel during provider pause and fences each expired worker', async () => {
   const t = convexTest(schema, modules)
   await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
   const first = await t.mutation(submit, input)
@@ -77,19 +101,88 @@ it('drains accepted jobs during provider pause and fences expired workers global
   await t.mutation(control, { secret, enabled: true, accepting: false, connected: true })
   const owner = await t.mutation(claim, { id: first.id })
   expect(owner?.status).toBe('uploading')
-  expect(await t.mutation(claim, { id: second.id })).toBeNull()
+  expect(await t.mutation(claim, { id: first.id })).toBeNull()
+  const neighbour = await t.mutation(claim, { id: second.id })
+  expect(neighbour?.status).toBe('uploading')
   vi.setSystemTime(Date.now() + 11 * 60 * 1000 + 1)
-  const successor = await t.mutation(claim, { id: second.id })
+  const successor = await t.mutation(claim, { id: first.id })
   expect(successor?.fence).toBeGreaterThan(owner?.fence ?? 0)
+  const stale = { id: first.id, fence: owner?.fence, progress, release: true, completed: true }
+  expect(await t.mutation(checkpoint, stale)).toBe(false)
+  expect(await t.mutation(checkpoint, { ...stale, fence: successor?.fence })).toBe(true)
+})
+
+it('claims batches up to the active cap and reports the backlog it left queued', async () => {
+  const t = convexTest(schema, modules)
+  const submitBatch = makeFunctionReference<'mutation'>('relay:submitBatch')
+  const claimBatch = makeFunctionReference<
+    'mutation',
+    { limit: number },
+    { jobs: Doc<'relay_jobs'>[]; backlog: boolean }
+  >('relay:claimBatch')
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  const { secret: _s, ...base } = input
+  const items = Array.from({ length: MAX_ACTIVE + 6 }, (_, index) => ({
+    ...base,
+    mediaId: `cap-${index}`,
+  }))
+  await t.mutation(submitBatch, { secret, items: items.slice(0, 200) })
+  await t.mutation(submitBatch, { secret, items: items.slice(200) })
+  const rounds: { jobs: Doc<'relay_jobs'>[]; backlog: boolean }[] = []
+  for (let round = 0; round <= MAX_ACTIVE / WORKER_SLOTS; round++)
+    rounds.push(await t.mutation(claimBatch, { limit: WORKER_SLOTS }))
+  const full = rounds.slice(0, -1)
+  expect(full.every((round) => round.jobs.length === WORKER_SLOTS)).toBe(true)
+  expect(rounds.at(-1)?.jobs).toHaveLength(0)
+  expect(rounds.every((round) => round.backlog)).toBe(true)
+  const claimed = full.flatMap((round) => round.jobs.map((job) => job._id))
+  expect(new Set(claimed).size).toBe(MAX_ACTIVE)
+  await expect(t.mutation(claimBatch, { limit: WORKER_SLOTS + 1 })).rejects.toThrow(/limit/)
+  const done = full[0]!.jobs[0]!
   expect(
     await t.mutation(checkpoint, {
-      id: first.id,
-      fence: owner?.fence,
+      id: done._id,
+      fence: done.fence,
       progress,
       release: true,
       completed: true,
     }),
-  ).toBe(false)
+  ).toBe(true)
+  const refill = await t.mutation(claimBatch, { limit: 32 })
+  expect(refill.jobs).toHaveLength(1)
+  expect(refill.backlog).toBe(true)
+})
+
+it('applies a checkpoint batch per lease and reclaims a dead worker without a job hint', async () => {
+  const t = convexTest(schema, modules)
+  const claimBatch = makeFunctionReference<
+    'mutation',
+    { limit: number },
+    { jobs: Doc<'relay_jobs'>[]; backlog: boolean }
+  >('relay:claimBatch')
+  const checkpointBatch = makeFunctionReference<'mutation'>('relay:checkpointBatch')
+  await t.mutation(control, { secret, enabled: true, accepting: true, connected: true })
+  await t.mutation(submit, input)
+  await t.mutation(submit, { ...input, mediaId: 'second' })
+  const { jobs, backlog } = await t.mutation(claimBatch, { limit: 8 })
+  expect(jobs).toHaveLength(2)
+  expect(backlog).toBe(false)
+  const entry = (job: Doc<'relay_jobs'>, fence: number) => ({
+    id: job._id,
+    fence,
+    progress: { ...progress, fileId: `file-${job.mediaId}`, offset: 4, total: 4 },
+    release: true,
+    completed: true,
+  })
+  expect(
+    await t.mutation(checkpointBatch, {
+      entries: [entry(jobs[0]!, jobs[0]!.fence), entry(jobs[1]!, jobs[1]!.fence + 1)],
+    }),
+  ).toEqual([true, false])
+  vi.setSystemTime(Date.now() + 11 * 60 * 1000 + 1)
+  const reclaimed = await t.mutation(claimBatch, { limit: 8 })
+  expect(reclaimed.jobs.map((job) => job.mediaId)).toEqual([jobs[1]!.mediaId])
+  expect(reclaimed.jobs[0]?.fence).toBe(jobs[1]!.fence + 1)
 })
 
 it('master disable prevents claims, while disconnect permanently revokes accepted authorization', async () => {

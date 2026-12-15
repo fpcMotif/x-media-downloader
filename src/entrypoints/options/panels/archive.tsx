@@ -211,14 +211,17 @@ export function ArchivePanel({ settings, update }: PanelProps) {
   const shown = matches.slice(0, visible)
   const remaining = matches.length - shown.length
 
-  const conversationList = (): JSX.Element | null => {
-    if (summaryLoad.state._tag === 'Loading') return <FieldDescription>Loading…</FieldDescription>
+  const conversationList = (): Option.Option<JSX.Element> => {
+    if (summaryLoad.state._tag === 'Loading')
+      return Option.some(<FieldDescription>Loading…</FieldDescription>)
     if (summaryLoad.state._tag === 'Failed') {
-      return <FieldDescription>Could not load the archive. Reload this page.</FieldDescription>
+      return Option.some(
+        <FieldDescription>Could not load the archive. Reload this page.</FieldDescription>,
+      )
     }
-    if (searching) return <FieldDescription>Searching…</FieldDescription>
+    if (searching) return Option.some(<FieldDescription>Searching…</FieldDescription>)
     if (shown.length > 0) {
-      return (
+      return Option.some(
         <ol {...stylex.props(styles.list)} data-xmd-divide="" aria-label="Captured conversations">
           {shown.map((c) => (
             <li key={c.conversationId} {...stylex.props(styles.row)}>
@@ -255,18 +258,20 @@ export function ArchivePanel({ settings, update }: PanelProps) {
               </div>
             </li>
           ))}
-        </ol>
+        </ol>,
       )
     }
     if (loaded.length > 0 || needle !== '') {
-      return (
+      return Option.some(
         <FieldDescription sx={styles.textPretty}>
           No conversations match “{needle}”.
-        </FieldDescription>
+        </FieldDescription>,
       )
     }
-    if (summary.tweets > 0) return null
-    return <FieldDescription sx={styles.textPretty}>Nothing captured yet.</FieldDescription>
+    if (summary.tweets > 0) return Option.none()
+    return Option.some(
+      <FieldDescription sx={styles.textPretty}>Nothing captured yet.</FieldDescription>,
+    )
   }
 
   return (
@@ -363,7 +368,7 @@ export function ArchivePanel({ settings, update }: PanelProps) {
           </span>
         </div>
 
-        {conversationList()}
+        {Option.getOrNull(conversationList())}
 
         {remaining > 0 && (
           <Button

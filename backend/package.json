@@ -10,6 +10,8 @@
     "codegen": "convex codegen",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "bench:relay": "bun scripts/relay-bench.ts",
+    "bench:relay:clean": "bun scripts/relay-bench-clean.ts",
     "test:coverage": "vitest run --coverage"
   },
   "dependencies": {

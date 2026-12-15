@@ -1,3 +1,4 @@
+import { Option } from 'effect'
 import type { MediaItem, Settings } from '@/packages/schema'
 import {
   type FilterSettings,
@@ -77,7 +78,17 @@ export function makeAdmissionGate(deps: {
       const targets = items.filter(
         (i) => !remoteOwned.has(i.id) && freeReason(i, filter, savedMediaIds) === null,
       )
-      let cursor = 0
+      const remoteProbe = remoteExecution ? deps.remoteSizeProbe : undefined
+      if (remoteProbe?.probeMany) {
+        const sizes = await remoteProbe.probeMany(targets.map((target) => target.url))
+        targets.forEach((target, index) => {
+          const bytes = Option.getOrElse(sizes[index] ?? Option.none(), () => 0)
+          if (!Number.isSafeInteger(bytes) || bytes <= 0)
+            throw new Error('Remote source size is unavailable; no job was submitted')
+          sizeById.set(target.id, bytes)
+        })
+      }
+      let cursor = remoteProbe?.probeMany ? targets.length : 0
       await Promise.all(
         Array.from({ length: Math.min(PROBE_CONCURRENCY, targets.length) }, async () => {
           // oxlint-disable no-await-in-loop -- each worker IS one lane of the parallel pool
