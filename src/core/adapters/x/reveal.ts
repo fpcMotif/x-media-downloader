@@ -75,6 +75,7 @@ const NON_REVEAL_CONTROL =
  *  4. (English net) an aria-label naming a known playback control.
  */
 const isOffLimits = (el: HTMLElement): boolean => {
+  if (el.closest('[data-media-press], [data-engagement-action]') !== null) return true
   if (el.closest(VIDEO_PLAYER_SEL) !== null || el.querySelector('video') !== null) return true
   /* v8 ignore next -- Element.textContent is never null per the DOM spec (only document/doctype are) */
   const text = (el.textContent ?? '').trim()

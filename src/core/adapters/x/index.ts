@@ -1,4 +1,5 @@
-import { TWEET_ARTICLE_SEL } from '../../../packages/clear/clearer'
+import { Option } from 'effect'
+import { TWEET_ARTICLE_SEL, ownsTweetElement } from '../../../packages/clear/clearer'
 import { resolveTweetMedia, upgradePhotoUrl } from '../../../packages/resolver'
 import type { JsonValue, MediaItem } from '@/packages/schema'
 import {
@@ -72,6 +73,7 @@ const linkContext = (a: Element | null): TweetContext | null =>
 function contextFromArticle(article: Element): TweetContext | null {
   let fallback: TweetContext | null = null
   for (const a of article.querySelectorAll(STATUS_LINK_SEL)) {
+    if (!ownsTweetElement(article, a)) continue
     /* v8 ignore next -- `a` matches `a[href*="/status/"]`, so getAttribute('href') is never null */
     const ctx = contextFromPath(a.getAttribute('href') ?? '')
     if (ctx?.handle) return ctx
@@ -111,7 +113,11 @@ export function focusedTweetArticle(doc: Document): Element | null {
   }
   const fromActive = doc.activeElement?.closest(TWEET_ARTICLE_SEL)
   if (fromActive) return fromActive
-  return doc.querySelector(`${TWEET_ARTICLE_SEL}:focus-within`)
+  return doc.querySelector(
+    TWEET_ARTICLE_SEL.split(',')
+      .map((selector) => `${selector.trim()}:focus-within`)
+      .join(','),
+  )
 }
 
 /**
@@ -128,14 +134,32 @@ function resolveTweetContext(
   article: Element | null,
   pathname: string,
 ): TweetContext | null {
-  const own = linkContext(img.closest(STATUS_LINK_SEL))
+  const own = linkContext(Option.getOrNull(photoAnchor(img, Option.fromNullishOr(article))))
   if (own) return own
   const quoteCard = article ? img.closest('div[role="link"]') : null
   const quote = quoteCard && article!.contains(quoteCard) ? quoteCard : null
-  if (quote) return null
+  if (quote && quote !== article) return null
   return (article ? contextFromArticle(article) : null) ?? contextFromPath(pathname)
 }
 
+function photoAnchor(
+  img: HTMLImageElement,
+  article: Option.Option<Element>,
+): Option.Option<Element> {
+  const closest = img.closest(STATUS_LINK_SEL)
+  if (closest) return Option.some(closest)
+  if (Option.isNone(article)) return Option.none()
+  // x-web renders the photo `<img>` as a sibling of its `/photo/{n}` anchor, not
+  // inside it: climb to the smallest container holding exactly one of each.
+  let container = img.parentElement
+  while (container && container !== article.value) {
+    const photos = container.querySelectorAll('img[src*="pbs.twimg.com/media/"]')
+    const anchors = container.querySelectorAll('a[href*="/photo/"]')
+    if (photos.length === 1 && anchors.length === 1) return Option.fromNullishOr(anchors[0])
+    container = container.parentElement
+  }
+  return Option.none()
+}
 /** Position of `img` among the article's grabbable photos sharing `tweetId`
  *  (or 0). The DOM-order fallback index when no `/photo/{n}` ordinal is known. */
 function photoIndexInArticle(
@@ -145,7 +169,8 @@ function photoIndexInArticle(
 ): number {
   const photos = Array.from(article.querySelectorAll('img')).filter((el) => {
     if (!isGrabbablePhotoUrl(el.currentSrc || el.src)) return false
-    const elCtx = linkContext(el.closest(STATUS_LINK_SEL))
+    if (!ownsTweetElement(article, el)) return false
+    const elCtx = linkContext(Option.getOrNull(photoAnchor(el, Option.some(article))))
     return (elCtx?.tweetId ?? tweetId) === tweetId
   })
   const pos = photos.indexOf(img)

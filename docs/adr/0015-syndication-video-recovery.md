@@ -8,7 +8,8 @@ Media detection has two paths with **asymmetric type coverage**:
 
 - The **passive GraphQL tee** (ADR-0001) copies X's own `TweetDetail` /
   timeline responses and resolves photos **and** videos/GIFs (the MP4 url lives
-  only in `extended_entities.media[].video_info`).
+  only in `extended_entities.media[].video_info`, or `media_entities2[].video_info`
+  on x-web, ADR-0024).
 - The **DOM fallback** (`detectRenderedImageElements`) reads rendered `<img>`
   under `pbs.twimg.com/media/` — **photos only**. A `<video>` has a `blob:`
   `currentSrc` and its poster lives under `…_video_thumb…` (not `/media/`), so a

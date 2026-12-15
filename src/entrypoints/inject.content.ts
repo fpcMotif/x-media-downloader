@@ -1,5 +1,8 @@
 import { adapterForHostname, ALL_ADAPTERS } from '../core/adapters/registry'
-import { matchReleaseMutationOp } from '../core/adapters/x/tracked-mutation'
+import {
+  matchReleaseMutationOp,
+  mutationRequestBodyFromUrl,
+} from '../core/adapters/x/tracked-mutation'
 import {
   makeTeeBudget,
   readBoundedUtf8Response,
@@ -177,7 +180,8 @@ export default defineContentScript({
           this.addEventListener('load', () => {
             try {
               const body = this.responseText
-              const requestBody = xhrMutationBody.get(this) ?? null
+              const requestBody =
+                xhrMutationBody.get(this) ?? (mutationRequestBodyFromUrl(String(url)) || null)
               // A mutation body is a small GraphQL envelope; anything at this size
               // is not the evidence #63 is looking for.
               if (
@@ -240,7 +244,9 @@ export default defineContentScript({
             .catch(() => {})
         }
         if (isMutationUrl(reqUrl)) {
-          const requestBody = isStringInitBody(init?.body) ? init.body : null
+          const requestBody = isStringInitBody(init?.body)
+            ? init.body
+            : mutationRequestBodyFromUrl(reqUrl) || null
           void promise
             .then((res) =>
               readTeeBody(res, mutationTeeBudget).then((body) => {
