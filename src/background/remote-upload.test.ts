@@ -92,6 +92,68 @@ function makeBatchReconcileFixture(
 
 beforeEach(() => vi.restoreAllMocks())
 
+const SubmitCall = Schema.Struct({
+  path: Schema.String,
+  args: Schema.Struct({
+    secret: Schema.String,
+    mediaId: Schema.optionalKey(Schema.String),
+    items: Schema.optionalKey(Schema.Array(Schema.Struct({ mediaId: Schema.String }))),
+  }),
+})
+
+describe('submit target', () => {
+  it('sends an old-server receipt and new items each to their own server and secret', async () => {
+    const store = memoryStore()
+    await store.set([
+      {
+        mediaId: 'old',
+        deviceId: 'device',
+        deploymentUrl: 'https://old.convex.cloud',
+        syncSecret: 'old-secret',
+        sourceUrl: 'https://pbs.twimg.com/media/old.jpg',
+        path: 'twitter/old.jpg',
+        contentType: 'image/jpeg',
+        accepted: false,
+      },
+    ])
+    const sent: { origin: string; path: string; secret: string; ids: string[] }[] = []
+    const remote = makeRemoteUpload({
+      getSettings: async () => settings,
+      store,
+      onHistoryNotice: () => {},
+      fetchImpl: async (url, init) => {
+        const call = Schema.decodeUnknownSync(SubmitCall)(JSON.parse(bodyText(init)))
+        const ids = call.args.items?.map((entry) => entry.mediaId) ?? [call.args.mediaId ?? '']
+        sent.push({
+          origin: new URL(urlString(url)).origin,
+          path: call.path,
+          secret: call.args.secret,
+          ids,
+        })
+        const value =
+          call.path === 'relay:submitBatch'
+            ? ids.map((mediaId) => ({ mediaId, id: `job-${mediaId}`, created: true }))
+            : { id: 'job-old', created: true }
+        return Response.json({ status: 'success', value })
+      },
+    })
+    const candidate = (id: string) => ({
+      item: { ...item.item, id, url: `https://pbs.twimg.com/media/${id}.jpg` },
+      filename: `twitter/${id}.jpg`,
+      estimatedBytes: 4,
+    })
+    await remote.record(settings, [candidate('old'), candidate('n1'), candidate('n2')])
+    const byOrigin = (origin: string) => sent.filter((entry) => entry.origin === origin)
+    expect(byOrigin('https://old.convex.cloud').map((entry) => [entry.secret, entry.ids])).toEqual([
+      ['old-secret', ['old']],
+    ])
+    expect(byOrigin('https://test.convex.cloud').map((entry) => [entry.secret, entry.ids])).toEqual(
+      [['test-secret', ['n1', 'n2']]],
+    )
+    expect(sent).toHaveLength(2)
+  })
+})
+
 describe('metadata-only queue acceptance', () => {
   it('submits only metadata and reads usage charged by durable server acceptance', async () => {
     const calls: { url: string; body: string }[] = []
