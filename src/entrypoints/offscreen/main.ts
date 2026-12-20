@@ -9,6 +9,7 @@
  */
 import type { JsonObject } from '@/packages/schema'
 import { isJsonObject, isJsonString } from '@/core/adapters/json-predicates'
+import { base64ToBytes } from '@/packages/kernel/bytes-base64'
 import { isFromExtensionWorker } from '@/packages/kernel/sender-guard'
 
 // A `type` alias, not an `interface`: `isSaveRequest`'s predicate narrows from
@@ -17,7 +18,7 @@ import { isFromExtensionWorker } from '@/packages/kernel/sender-guard'
 // assignability with "index signature for type 'string' is missing".
 type OffscreenSaveRequest = {
   readonly _tag: 'OffscreenSaveRequest'
-  readonly bytes: ReadonlyArray<number>
+  readonly base64: string
   readonly mimeType: string
   readonly filename: string
 }
@@ -26,7 +27,7 @@ type OffscreenSaveRequest = {
 function isSaveRequest(message: JsonObject): message is OffscreenSaveRequest {
   return (
     message._tag === 'OffscreenSaveRequest' &&
-    Array.isArray(message.bytes) &&
+    isJsonString(message.base64) &&
     isJsonString(message.mimeType) &&
     isJsonString(message.filename)
   )
@@ -46,7 +47,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
   void (async () => {
     let objectUrl: string | null = null
     try {
-      const blob = new Blob([Uint8Array.from(m.bytes)], { type: m.mimeType })
+      const blob = new Blob([base64ToBytes(m.base64)], { type: m.mimeType })
       objectUrl = URL.createObjectURL(blob)
       const downloadId = await browser.downloads.download({
         url: objectUrl,

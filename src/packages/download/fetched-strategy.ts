@@ -2,6 +2,7 @@ import { Effect } from 'effect'
 import { DownloadError, OffscreenSaveError } from './lib/errors'
 import { errorReason } from '@/packages/kernel/error'
 import { bindFetch } from '@/packages/kernel/fetch'
+import { bytesToBase64 } from '@/packages/kernel/bytes-base64'
 import { cdnMatchPatternsForAllAdapters } from '@/core/adapters/registry'
 import type { DownloadStrategy, SaveRequest } from './strategy'
 
@@ -230,7 +231,7 @@ let offscreenSaves = 0
  *  sides of a `runtime.sendMessage` cannot literally share a type. */
 interface OffscreenSaveRequestMessage {
   readonly _tag: 'OffscreenSaveRequest'
-  readonly bytes: ReadonlyArray<number>
+  readonly base64: string
   readonly mimeType: string
   readonly filename: string
 }
@@ -270,7 +271,7 @@ export function makeOffscreenPort(): OffscreenPort {
         OffscreenSaveReply
       >({
         _tag: 'OffscreenSaveRequest',
-        bytes: Array.from(bytes),
+        base64: bytesToBase64(bytes),
         mimeType,
         filename,
       })
