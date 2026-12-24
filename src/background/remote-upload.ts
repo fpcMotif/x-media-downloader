@@ -37,6 +37,16 @@ const BatchAcceptance = Schema.Array(BatchItemResult)
 const ProbedSizes = Schema.Array(Schema.NullOr(Schema.Number))
 const PROBE_BATCH = 200
 const SUBMIT_BATCH = 200
+const batchesByTarget = (rows: ReadonlyArray<Receipt>): Receipt[][] =>
+  [
+    ...Map.groupBy(rows, (row) =>
+      JSON.stringify([row.deploymentUrl, row.deviceId, row.syncSecret]),
+    ).values(),
+  ].flatMap((group) =>
+    Array.from({ length: Math.ceil(group.length / SUBMIT_BATCH) }, (_, index) =>
+      group.slice(index * SUBMIT_BATCH, (index + 1) * SUBMIT_BATCH),
+    ),
+  )
 const Setup = Schema.Struct({ available: Schema.Boolean, reason: Schema.NullOr(Schema.String) })
 const Status = Schema.Array(
   Schema.Struct({
@@ -277,11 +287,7 @@ export function makeRemoteUpload(deps: {
     isNewByMediaId: ReadonlyMap<string, boolean>,
   ): Promise<ReadonlyArray<string>> => {
     if (receipts.length === 0) return []
-    if (receipts.length <= SUBMIT_BATCH)
-      return await submitChunk(settings, receipts, isNewByMediaId)
-    const chunks = Array.from({ length: Math.ceil(receipts.length / SUBMIT_BATCH) }, (_, index) =>
-      receipts.slice(index * SUBMIT_BATCH, (index + 1) * SUBMIT_BATCH),
-    )
+    const chunks = batchesByTarget(receipts)
     const created: string[] = []
     const runChunk = async (index: number): Promise<void> => {
       const chunk = chunks[index]
@@ -458,14 +464,7 @@ export function makeRemoteUpload(deps: {
     queue.run(async () => {
       const settings = await deps.getSettings()
       const rows = (await read()).filter((row) => !row.accepted || row.historyOutcome === 'failed')
-      const groups = Map.groupBy(rows, (row) =>
-        JSON.stringify([row.deploymentUrl, row.deviceId, row.syncSecret]),
-      )
-      const batches = [...groups.values()].flatMap((group) =>
-        Array.from({ length: Math.ceil(group.length / SUBMIT_BATCH) }, (_, index) =>
-          group.slice(index * SUBMIT_BATCH, (index + 1) * SUBMIT_BATCH),
-        ),
-      )
+      const batches = batchesByTarget(rows)
       const pending: Receipt[][] = []
       const recover = async (index: number): Promise<void> => {
         const batch = batches[index]
